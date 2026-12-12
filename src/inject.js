@@ -1982,20 +1982,65 @@
   }
 
   function hasMessengerFullscreenOverlay() {
-    if (/\/messages\/media\b/i.test(window.location.pathname)) {
+    if (/\/(?:messages\/media|messenger_media|photo)\b/i.test(window.location.pathname)) {
       return true;
     }
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     if (vw < 400 || vh < 300) return false;
+
+    const sidebarRoot =
+      (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
+      (cachedThreadListRoot && cachedThreadListRoot.isConnected && cachedThreadListRoot) ||
+      document.querySelector('div[role="navigation"]');
+
     const dialogs = document.querySelectorAll('[role="dialog"]');
     for (let i = 0; i < dialogs.length; i += 1) {
       const d = dialogs[i];
+      if (sidebarRoot && d.contains(sidebarRoot)) continue;
       const r = d.getBoundingClientRect();
       if (r.left <= 80 && r.width >= vw * 0.62 && r.height >= vh * 0.55) {
         return true;
       }
     }
+
+    // Class-agnostic native hit-test: if Messenger's sidebar exists in split view,
+    // check whether a full-viewport lightbox/backdrop is physically occluding the left column.
+    if (sidebarRoot && sidebarRoot.isConnected) {
+      const sr = sidebarRoot.getBoundingClientRect();
+      if (sr.width >= 180 && sr.height >= vh * 0.5 && sr.left <= 40) {
+        const probeX = Math.min(Math.max(Math.round(sr.left + 44), 24), Math.round(sr.right - 24));
+        const probeY = Math.round(vh * 0.5);
+        const hit = document.elementFromPoint(probeX, probeY);
+        if (hit && !sidebarRoot.contains(hit) && !hit.contains(sidebarRoot)) {
+          let cur = hit;
+          let depth = 0;
+          while (cur && cur !== document.body && cur !== document.documentElement && depth < 12) {
+            if (cur.contains(sidebarRoot)) break;
+            const r = cur.getBoundingClientRect();
+            if (r.left <= 60 && r.width >= vw * 0.72 && r.height >= vh * 0.62) {
+              return true;
+            }
+            cur = cur.parentElement;
+            depth += 1;
+          }
+        }
+      }
+    }
+
+    // Fallback: Messenger's photo/video lightbox places a download button in the top-right chrome
+    // (`top <= 96, right >= vw - 220`) which never exists in normal chat view (only call/video/info).
+    const dlBtns = document.querySelectorAll(
+      '[aria-label*="tải xuống" i], [aria-label*="download" i], a[download]'
+    );
+    for (let i = 0; i < dlBtns.length; i += 1) {
+      const b = dlBtns[i];
+      const br = b.getBoundingClientRect();
+      if (br.width >= 18 && br.width <= 72 && br.height >= 18 && br.height <= 72 && br.top >= 0 && br.top <= 96 && br.right >= vw - 220) {
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -2033,7 +2078,14 @@
     }, delayMs);
   }
 
-  let overlayCheckTimer = null;
+  let overlayCheckTimers = [];
+
+  function clearOverlayCheckTimers() {
+    for (let i = 0; i < overlayCheckTimers.length; i += 1) {
+      clearTimeout(overlayCheckTimers[i]);
+    }
+    overlayCheckTimers = [];
+  }
 
   function stopUnifiedPolling() {
     if (unifiedScrapeTimer) {
@@ -2044,25 +2096,26 @@
       clearInterval(unifiedPollTimer);
       unifiedPollTimer = null;
     }
-    if (overlayCheckTimer) {
-      clearTimeout(overlayCheckTimer);
-      overlayCheckTimer = null;
-    }
+    clearOverlayCheckTimers();
   }
 
-  function scheduleOverlayYieldCheck(delayMs) {
+  function scheduleOverlayYieldCheck(delays) {
     if (!unifiedModeActive) return;
-    if (overlayCheckTimer) clearTimeout(overlayCheckTimer);
-    overlayCheckTimer = setTimeout(() => {
-      overlayCheckTimer = null;
-      checkMessengerOverlayYield();
-    }, delayMs);
+    clearOverlayCheckTimers();
+    const list = Array.isArray(delays) ? delays : [delays];
+    for (let i = 0; i < list.length; i += 1) {
+      overlayCheckTimers.push(
+        setTimeout(() => {
+          checkMessengerOverlayYield();
+        }, list[i])
+      );
+    }
   }
 
   document.addEventListener(
     'click',
     () => {
-      if (unifiedModeActive) scheduleOverlayYieldCheck(80);
+      if (unifiedModeActive) scheduleOverlayYieldCheck([60, 220, 550]);
     },
     { capture: true, passive: true }
   );
@@ -2070,7 +2123,7 @@
     'keydown',
     (event) => {
       if (unifiedModeActive && event.key === 'Escape') {
-        scheduleOverlayYieldCheck(80);
+        scheduleOverlayYieldCheck([60, 220]);
       }
     },
     { capture: true, passive: true }

@@ -1253,16 +1253,44 @@
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     if (vw < 400 || vh < 300) return false;
+
+    const chatListPane = findZaloChatListPane(cachedZaloRailEl);
+
     const candidates = document.querySelectorAll(
       '#image-show__thumb, .image-show, [class*="image-show" i], [class*="media-viewer" i], .zl-modal, .z-modal, [role="dialog"]'
     );
     for (let i = 0; i < candidates.length; i += 1) {
       const el = candidates[i];
+      if (chatListPane && el.contains(chatListPane)) continue;
       const r = el.getBoundingClientRect();
       if (r.left <= 80 && r.width >= vw * 0.6 && r.height >= vh * 0.55) {
         return true;
       }
     }
+
+    // Class-agnostic native hit-test: detect any full-viewport image viewer or modal covering Zalo's left column.
+    if (chatListPane && chatListPane.isConnected) {
+      const sr = chatListPane.getBoundingClientRect();
+      if (sr.width >= 180 && sr.height >= vh * 0.5 && sr.left <= 40) {
+        const probeX = Math.min(Math.max(Math.round(sr.left + 44), 24), Math.round(sr.right - 24));
+        const probeY = Math.round(vh * 0.5);
+        const hit = document.elementFromPoint(probeX, probeY);
+        if (hit && !chatListPane.contains(hit) && !hit.contains(chatListPane)) {
+          let cur = hit;
+          let depth = 0;
+          while (cur && cur !== document.body && cur !== document.documentElement && depth < 12) {
+            if (cur.contains(chatListPane)) break;
+            const r = cur.getBoundingClientRect();
+            if (r.left <= 60 && r.width >= vw * 0.72 && r.height >= vh * 0.62) {
+              return true;
+            }
+            cur = cur.parentElement;
+            depth += 1;
+          }
+        }
+      }
+    }
+
     return false;
   }
 
@@ -1301,7 +1329,14 @@
     }, delayMs);
   }
 
-  let zaloOverlayCheckTimer = null;
+  let zaloOverlayCheckTimers = [];
+
+  function clearZaloOverlayCheckTimers() {
+    for (let i = 0; i < zaloOverlayCheckTimers.length; i += 1) {
+      clearTimeout(zaloOverlayCheckTimers[i]);
+    }
+    zaloOverlayCheckTimers = [];
+  }
 
   function stopZaloUnifiedPolling() {
     if (unifiedScrapeTimer) {
@@ -1312,10 +1347,7 @@
       clearInterval(unifiedPollTimer);
       unifiedPollTimer = null;
     }
-    if (zaloOverlayCheckTimer) {
-      clearTimeout(zaloOverlayCheckTimer);
-      zaloOverlayCheckTimer = null;
-    }
+    clearZaloOverlayCheckTimers();
     if (convListObserver) {
       convListObserver.disconnect();
       convListObserver = null;
@@ -1323,19 +1355,23 @@
     }
   }
 
-  function scheduleZaloOverlayYieldCheck(delayMs) {
+  function scheduleZaloOverlayYieldCheck(delays) {
     if (!unifiedModeActive) return;
-    if (zaloOverlayCheckTimer) clearTimeout(zaloOverlayCheckTimer);
-    zaloOverlayCheckTimer = setTimeout(() => {
-      zaloOverlayCheckTimer = null;
-      checkZaloOverlayYield();
-    }, delayMs);
+    clearZaloOverlayCheckTimers();
+    const list = Array.isArray(delays) ? delays : [delays];
+    for (let i = 0; i < list.length; i += 1) {
+      zaloOverlayCheckTimers.push(
+        setTimeout(() => {
+          checkZaloOverlayYield();
+        }, list[i])
+      );
+    }
   }
 
   document.addEventListener(
     'click',
     () => {
-      if (unifiedModeActive) scheduleZaloOverlayYieldCheck(80);
+      if (unifiedModeActive) scheduleZaloOverlayYieldCheck([60, 220, 550]);
     },
     { capture: true, passive: true }
   );
@@ -1343,7 +1379,7 @@
     'keydown',
     (event) => {
       if (unifiedModeActive && event.key === 'Escape') {
-        scheduleZaloOverlayYieldCheck(80);
+        scheduleZaloOverlayYieldCheck([60, 220]);
       }
     },
     { capture: true, passive: true }
