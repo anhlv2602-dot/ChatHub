@@ -1,25 +1,10 @@
-pub fn parse_unread_badge(title: &str) -> Option<String> {
-    let trimmed = title.trim_start();
-    let rest = trimmed.strip_prefix('(')?;
-    let end = rest.find(')')?;
-    let candidate = &rest[..end];
-    if candidate.is_empty() {
-        return None;
-    }
-
-    let (digits, plus) = match candidate.strip_suffix('+') {
-        Some(prefix) => (prefix, true),
-        None => (candidate, false),
-    };
-
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-
-    if plus {
-        Some(format!("{digits}+"))
+pub fn format_unread_badge(count: u32) -> Option<String> {
+    if count == 0 {
+        None
+    } else if count > 99 {
+        Some("99+".to_string())
     } else {
-        Some(digits.to_string())
+        Some(count.to_string())
     }
 }
 
@@ -43,14 +28,13 @@ pub fn set_dock_badge(_badge: Option<&str>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::parse_unread_badge;
+    use super::format_unread_badge;
 
     #[test]
-    fn parses_unread_counts_from_title() {
-        assert_eq!(parse_unread_badge("(3) Messenger | Facebook"), Some("3".to_string()));
-        assert_eq!(parse_unread_badge("(20+) Messenger"), Some("20+".to_string()));
-        assert_eq!(parse_unread_badge("Messenger | Facebook"), None);
-        assert_eq!(parse_unread_badge("(abc) Messenger"), None);
-        assert_eq!(parse_unread_badge("() Messenger"), None);
+    fn formats_unread_badge_counts() {
+        assert_eq!(format_unread_badge(0), None);
+        assert_eq!(format_unread_badge(1), Some("1".to_string()));
+        assert_eq!(format_unread_badge(99), Some("99".to_string()));
+        assert_eq!(format_unread_badge(100), Some("99+".to_string()));
     }
 }

@@ -21,7 +21,7 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use menu::{build_menus, MenuAction};
 use url_guard::{
     is_allowed_in_app_url, is_blocked_facebook_nav_url, is_call_popup_url, is_chat_page_url,
-    is_facebook_home_redirect, safe_external_url, MESSENGER_URL,
+    is_facebook_home_redirect, is_meta_infra_url, safe_external_url, MESSENGER_URL,
 };
 use window_state::{load_window_state, save_window_state, MIN_HEIGHT, MIN_WIDTH};
 
@@ -35,7 +35,8 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/trayTemplate@2x.png");
 enum UserEvent {
     Navigate(String),
     LogoutRequested,
-    TitleChanged(String),
+    UnreadCountChanged(u32),
+    OpenExternal(String),
     RetryLoad,
     MenuAction(MenuAction),
     TrayToggle,
@@ -46,6 +47,8 @@ enum UserEvent {
 struct IpcMessage {
     token: String,
     action: String,
+    url: Option<String>,
+    count: Option<u32>,
 }
 
 fn generate_ipc_token() -> String {
@@ -88,10 +91,13 @@ fn run_smoke_test_guards() -> bool {
     allowed.iter().all(|u| is_allowed_in_app_url(u))
         && is_chat_page_url("https://www.facebook.com/messages/")
         && !is_chat_page_url("https://www.facebook.com/login/")
+        && is_meta_infra_url("https://www.fbsbx.com/test")
+        && safe_external_url("https://www.fbsbx.com/test").is_none()
         && blocked
             .iter()
             .all(|u| !is_allowed_in_app_url(u) && is_blocked_facebook_nav_url(u))
-        && dock::parse_unread_badge("(5) Messenger").as_deref() == Some("5")
+        && dock::format_unread_badge(0).is_none()
+        && dock::format_unread_badge(3).as_deref() == Some("3")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -157,8 +163,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_menu_on_left_click(false)
         .build()?;
 
+    // Clear any stale Dock badge on launch.
+    dock::set_dock_badge(None);
+
     let nav_proxy = proxy.clone();
-    let title_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
     let expected_token = ipc_token.clone();
 
@@ -173,18 +181,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_url(initial_url)
         .with_initialization_script(&init_script)
         .with_navigation_handler(move |url| {
-            if is_allowed_in_app_url(&url) {
+            if is_allowed_in_app_url(&url) || is_meta_infra_url(&url) {
                 return true;
             }
             if is_facebook_home_redirect(&url) {
                 let _ = nav_proxy.send_event(UserEvent::Navigate(MESSENGER_URL.to_string()));
                 return false;
-            }
-            if is_blocked_facebook_nav_url(&url) {
-                return false;
-            }
-            if let Some(ext) = safe_external_url(&url) {
-                let _ = open::that_detached(ext);
             }
             false
         })
@@ -192,15 +194,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if is_call_popup_url(&url) {
                 return NewWindowResponse::Allow;
             }
-            if !is_blocked_facebook_nav_url(&url) {
-                if let Some(ext) = safe_external_url(&url) {
-                    let _ = open::that_detached(ext);
-                }
+            if let Some(ext) = safe_external_url(&url) {
+                let _ = open::that_detached(ext);
             }
             NewWindowResponse::Deny
-        })
-        .with_document_title_changed_handler(move |title| {
-            let _ = title_proxy.send_event(UserEvent::TitleChanged(title));
         })
         .with_ipc_handler(move |req| {
             if let Ok(msg) = serde_json::from_str::<IpcMessage>(req.body()) {
@@ -211,6 +208,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         "retry" => {
                             let _ = ipc_proxy.send_event(UserEvent::RetryLoad);
+                        }
+                        "open_external" => {
+                            if let Some(url) = msg.url {
+                                let _ = ipc_proxy.send_event(UserEvent::OpenExternal(url));
+                            }
+                        }
+                        "unread_count" => {
+                            if let Some(count) = msg.count {
+                                let _ = ipc_proxy.send_event(UserEvent::UnreadCountChanged(count));
+                            }
                         }
                         _ => {}
                     }
@@ -271,14 +278,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 UserEvent::RetryLoad => {
                     let _ = webview.load_url(MESSENGER_URL);
                 }
-                UserEvent::TitleChanged(title) => {
-                    let badge = dock::parse_unread_badge(&title);
+                UserEvent::UnreadCountChanged(count) => {
+                    let badge = dock::format_unread_badge(count);
                     dock::set_dock_badge(badge.as_deref());
                     let tooltip = match badge {
                         Some(b) => format!("Messenger ({b} tin chưa đọc)"),
                         None => "Messenger".to_string(),
                     };
                     let _ = tray_icon.set_tooltip(Some(tooltip));
+                }
+                UserEvent::OpenExternal(url) => {
+                    if let Some(ext) = safe_external_url(&url) {
+                        let _ = open::that_detached(ext);
+                    }
                 }
                 UserEvent::TrayToggle => {
                     if is_visible && window.is_focused() {

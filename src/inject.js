@@ -22,6 +22,18 @@
     );
   }
 
+  function isMetaInfraHost(hostname) {
+    const host = (hostname || '').toLowerCase();
+    return (
+      host === 'fbsbx.com' ||
+      host.endsWith('.fbsbx.com') ||
+      host === 'fbcdn.net' ||
+      host.endsWith('.fbcdn.net') ||
+      host === 'facebook.net' ||
+      host.endsWith('.facebook.net')
+    );
+  }
+
   if (
     (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') ||
     !isTrustedMetaHost(window.location.hostname)
@@ -712,10 +724,93 @@
     return true;
   }
 
+  let lastSentUnreadCount = -1;
+
+  function hasUnreadBlueDot(rowEl) {
+    const dots = rowEl.querySelectorAll('span, div');
+    const limit = Math.min(dots.length, 40);
+    for (let i = 0; i < limit; i += 1) {
+      const el = dots[i];
+      if (!el || el.children.length > 0) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 6 || rect.width > 16 || rect.height < 6 || rect.height > 16) continue;
+      if (Math.abs(rect.width - rect.height) > 2) continue;
+
+      const cs = window.getComputedStyle(el);
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') continue;
+      const br = parseFloat(cs.borderRadius) || 0;
+      if (br < rect.width / 2 - 1) continue;
+
+      const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(
+        cs.backgroundColor || ''
+      );
+      if (!m) continue;
+      const r = Number(m[1]);
+      const g = Number(m[2]);
+      const b = Number(m[3]);
+      const a = m[4] === undefined ? 1 : Number(m[4]);
+      if (a >= 0.85 && r <= 110 && g >= 60 && g <= 190 && b >= 200 && b - g >= 20) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isRowUnread(rowEl) {
+    if (!rowEl) return false;
+    const labelSelector =
+      '[aria-label*="chưa đọc" i], [aria-label*="unread" i], [aria-label*="đánh dấu là đã đọc" i], [aria-label*="mark as read" i]';
+    if (rowEl.matches(labelSelector) || rowEl.querySelector(labelSelector)) {
+      return true;
+    }
+    return hasUnreadBlueDot(rowEl);
+  }
+
+  function countUnreadMessengerThreads() {
+    if (!isChatPath(window.location.pathname)) return 0;
+
+    const mainEl = document.querySelector('div[role="main"]');
+    const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    const links = document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]');
+    const seenThreads = new Set();
+    let unreadCount = 0;
+
+    for (const link of links) {
+      let threadKey = '';
+      try {
+        threadKey = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+      } catch {
+        continue;
+      }
+      if (!threadKey || seenThreads.has(threadKey)) continue;
+
+      const rect = link.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.left >= mainLeft) continue;
+      seenThreads.add(threadKey);
+
+      const rowEl = link.closest('[role="row"]') || link;
+      if (isRowUnread(rowEl)) {
+        unreadCount += 1;
+      }
+    }
+
+    return unreadCount;
+  }
+
+  function syncUnreadCount() {
+    const count = countUnreadMessengerThreads();
+    if (count === lastSentUnreadCount) return;
+    lastSentUnreadCount = count;
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify({ token: IPC_TOKEN, action: 'unread_count', count }));
+    }
+  }
+
   function syncAll() {
     if (!enforceSpaRoute()) return;
     hideBannerAndReclaimLayout();
     syncFooter();
+    syncUnreadCount();
   }
 
   let syncPending = false;
@@ -762,7 +857,7 @@
     return result;
   };
 
-  // Capture-phase click guard for non-chat Facebook links
+  // Capture-phase click guard for non-chat Facebook links and explicit external links
   document.addEventListener(
     'click',
     (event) => {
@@ -770,14 +865,42 @@
       if (!target) return;
       const href = target.getAttribute('href');
       if (!href || href.startsWith('#')) return;
-      if (!isAllowedFacebookTarget(href)) {
+
+      let parsed;
+      try {
+        parsed = new URL(href, window.location.href);
+      } catch {
+        return;
+      }
+
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return;
+      }
+
+      if (isTrustedMetaHost(parsed.hostname)) {
+        if (!isAllowedFacebookTarget(href)) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+
+      if (!isMetaInfraHost(parsed.hostname)) {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
+        if (window.ipc && typeof window.ipc.postMessage === 'function') {
+          window.ipc.postMessage(
+            JSON.stringify({ token: IPC_TOKEN, action: 'open_external', url: parsed.toString() })
+          );
+        }
       }
     },
     true
   );
+
+  setInterval(syncUnreadCount, 2000);
 
   window.addEventListener('popstate', scheduleSync);
   window.addEventListener('resize', scheduleSync, { passive: true });
