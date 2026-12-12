@@ -2,13 +2,53 @@
   'use strict';
 
   const IPC_TOKEN = '__IPC_TOKEN__';
+  const SERVICE_ID = 'messenger';
   const MESSENGER_URL = 'https://www.facebook.com/messages/';
-  const ALLOWED_PATH_RE = /^\/(messages|t|e2ee|messenger_media|groupcall|videocall|call|login(\.php)?|checkpoint|two_step_verification|two_factor|recover|auth|privacy\/consent|cookie|consent)(\/|$)/i;
+  const ALLOWED_PATH_RE = /^\/(messages|t|e2ee|messenger|messenger_media|messenger_e2ee|groupcall|videocall|call|login(\.php)?|login_alerts|checkpoint|two_step_verification|two_factor|recover|auth|auth_platform|x|oidc|device|interstitial|security|nt|zero|account|common|r\.php|privacy|cookie|consent)(\/|$)/i;
   const CHAT_PATH_RE = /^\/(messages|t|e2ee)(\/|$)/i;
+
+  // Capture native IPC + JSON references at document start before page scripts run.
+  const nativeStringify = JSON.stringify;
+  const nativePostMessage = (() => {
+    try {
+      if (
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.ipc &&
+        typeof window.webkit.messageHandlers.ipc.postMessage === 'function'
+      ) {
+        return window.webkit.messageHandlers.ipc.postMessage.bind(
+          window.webkit.messageHandlers.ipc
+        );
+      }
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        return window.ipc.postMessage.bind(window.ipc);
+      }
+    } catch {}
+    return null;
+  })();
+
+  function sendIpc(payload) {
+    if (!nativePostMessage) return;
+    try {
+      nativePostMessage(nativeStringify({ token: IPC_TOKEN, service: SERVICE_ID, ...payload }));
+    } catch {}
+  }
 
   function isRedirectShimHost(hostname) {
     const host = (hostname || '').toLowerCase();
     return host === 'l.facebook.com' || host === 'lm.facebook.com';
+  }
+
+  function isMetaAuthHost(hostname) {
+    const host = (hostname || '').toLowerCase();
+    return (
+      host === 'auth.meta.com' ||
+      host.endsWith('.auth.meta.com') ||
+      host === 'accountscenter.meta.com' ||
+      host === 'accountscenter.facebook.com' ||
+      host === 'accountscenter.instagram.com'
+    );
   }
 
   function isTrustedMetaHost(hostname) {
@@ -18,7 +58,8 @@
       host === 'facebook.com' ||
       host.endsWith('.facebook.com') ||
       host === 'messenger.com' ||
-      host.endsWith('.messenger.com')
+      host.endsWith('.messenger.com') ||
+      isMetaAuthHost(host)
     );
   }
 
@@ -49,7 +90,7 @@
     try {
       const parsed = new URL(rawHref, window.location.href);
       if (!isTrustedMetaHost(parsed.hostname)) return true;
-      if (parsed.hostname.toLowerCase() === 'accountscenter.facebook.com') return true;
+      if (isMetaAuthHost(parsed.hostname)) return true;
       return ALLOWED_PATH_RE.test(parsed.pathname);
     } catch {
       return false;
@@ -60,7 +101,7 @@
     try {
       const parsed = new URL(rawUrl, window.location.href);
       if (!isTrustedMetaHost(parsed.hostname)) return false;
-      if (parsed.hostname.toLowerCase() === 'accountscenter.facebook.com') return true;
+      if (isMetaAuthHost(parsed.hostname)) return true;
       return ALLOWED_PATH_RE.test(parsed.pathname);
     } catch {
       return false;
@@ -71,14 +112,36 @@
     ? window.location.href
     : MESSENGER_URL;
 
-  function injectLockStyle() {
-    const STYLE_ID = 'messenger-mac-lock-style';
-    if (document.getElementById(STYLE_ID)) return;
+  function setImportantIfChanged(el, prop, value) {
+    if (!el || !el.style) return;
+    if (
+      el.style.getPropertyValue(prop) === value &&
+      el.style.getPropertyPriority(prop) === 'important'
+    ) {
+      return;
+    }
+    el.style.setProperty(prop, value, 'important');
+  }
+
+  const LOCK_STYLE_ID = 'messenger-mac-lock-style';
+
+  // Only hide Facebook's top navigation banner on chat pages (/messages, /t, /e2ee).
+  // Never inject on /login, /checkpoint, /two_step_verification, or /auth_platform where
+  // div[role="banner"] holds login QR codes and Meta auth UI.
+  function syncLockStyle() {
+    const existing = document.getElementById(LOCK_STYLE_ID);
+    if (!isChatPath(window.location.pathname)) {
+      if (existing) {
+        existing.remove();
+      }
+      return;
+    }
+    if (existing) return;
     const target = document.head || document.documentElement;
     if (!target) return;
 
     const style = document.createElement('style');
-    style.id = STYLE_ID;
+    style.id = LOCK_STYLE_ID;
     style.textContent = `
       :root,
       html,
@@ -114,6 +177,81 @@
       nav a[href^="/gaming"] {
         display: none !important;
         pointer-events: none !important;
+      }
+
+      /* Lock root document overflow so no redundant outer window scrollbar appears on the
+         right edge, and collapse inner scrollbar gutters to 0px via standard scrollbar-width: none
+         (without legacy ::-webkit-scrollbar). This eliminates both Messenger's purple-to-blue
+         bubble-gradient gutter bleed on macOS classic/mouse scrollbar mode and WebKit's O(2^N)
+         RenderFlexibleBox relayout bug, while preserving full trackpad/wheel/keyboard scrolling. */
+      html,
+      body {
+        overflow: hidden !important;
+      }
+
+      html,
+      body,
+      div,
+      main,
+      nav,
+      aside,
+      section,
+      ul {
+        scrollbar-width: none !important;
+      }
+
+      #chathub-close-info-btn {
+        position: absolute !important;
+        top: 12px !important;
+        right: 12px !important;
+        z-index: 50 !important;
+        width: 28px !important;
+        height: 28px !important;
+        padding: 0 !important;
+        border: none !important;
+        border-radius: 999px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        background: rgba(0, 0, 0, 0.05) !important;
+        color: #5f6368 !important;
+        cursor: pointer !important;
+        transition: background-color 0.14s ease, color 0.14s ease !important;
+      }
+
+      #chathub-close-info-btn:hover {
+        background: rgba(0, 0, 0, 0.11) !important;
+        color: #1c1e21 !important;
+      }
+
+      #chathub-close-info-btn:focus-visible {
+        outline: 2px solid #0068ff !important;
+        outline-offset: 2px !important;
+      }
+
+      .__fb-dark-mode #chathub-close-info-btn {
+        background: rgba(255, 255, 255, 0.08) !important;
+        color: #b0b3b8 !important;
+      }
+
+      .__fb-dark-mode #chathub-close-info-btn:hover {
+        background: rgba(255, 255, 255, 0.16) !important;
+        color: #f2f3f5 !important;
+      }
+
+      /* Crisp native macOS 1px hairline dividers between edge-to-edge Messenger panes */
+      .chathub-pane-divider {
+        border-left: 1px solid rgba(0, 0, 0, 0.08) !important;
+      }
+
+      .__fb-dark-mode .chathub-pane-divider {
+        border-left: 1px solid rgba(255, 255, 255, 0.09) !important;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not(.__fb-light-mode) .chathub-pane-divider {
+          border-left: 1px solid rgba(255, 255, 255, 0.09) !important;
+        }
       }
     `;
     target.appendChild(style);
@@ -157,51 +295,109 @@
     }
   }
 
-  function stripOuterCardBox(el) {
+  function queueStyleOp(ops, el, prop, value) {
+    ops.push([el, prop, value]);
+  }
+
+  function flushStyleOps(ops) {
+    for (let i = 0; i < ops.length; i += 1) {
+      const op = ops[i];
+      setImportantIfChanged(op[0], op[1], op[2]);
+    }
+  }
+
+  const STRIP_CARD_SIDES = [
+    ['paddingTop', 'padding-top'],
+    ['paddingRight', 'padding-right'],
+    ['paddingBottom', 'padding-bottom'],
+    ['paddingLeft', 'padding-left'],
+    ['gap', 'gap'],
+    ['columnGap', 'column-gap'],
+    ['rowGap', 'row-gap'],
+  ];
+
+  // Read-only collector: gathers style mutations without dirtying layout inside read loops.
+  function collectStripOuterCardBoxOps(el, heightExpr, ops) {
     const cs = window.getComputedStyle(el);
-    const sides = [
-      ['paddingTop', 'padding-top'],
-      ['paddingRight', 'padding-right'],
-      ['paddingBottom', 'padding-bottom'],
-      ['paddingLeft', 'padding-left'],
-      ['gap', 'gap'],
-      ['columnGap', 'column-gap'],
-      ['rowGap', 'row-gap'],
-    ];
-    for (const [prop, cssName] of sides) {
+    for (let i = 0; i < STRIP_CARD_SIDES.length; i += 1) {
+      const [prop, cssName] = STRIP_CARD_SIDES[i];
       const val = parseFloat(cs[prop]) || 0;
       if (val >= 4 && val <= 28) {
-        el.style.setProperty(cssName, '0px', 'important');
+        queueStyleOp(ops, el, cssName, '0px');
       }
     }
 
-    el.style.setProperty('margin', '0px', 'important');
-    el.style.setProperty('border-radius', '0px', 'important');
-    el.style.setProperty('border', 'none', 'important');
-    el.style.setProperty('box-shadow', 'none', 'important');
-    el.style.setProperty('height', '100vh', 'important');
-    el.style.setProperty('min-height', '100vh', 'important');
-    el.style.setProperty('max-height', '100vh', 'important');
+    const h = heightExpr || '100vh';
+    queueStyleOp(ops, el, 'margin', '0px');
+    queueStyleOp(ops, el, 'border-radius', '0px');
+    queueStyleOp(ops, el, 'border', 'none');
+    queueStyleOp(ops, el, 'box-shadow', 'none');
+    queueStyleOp(ops, el, 'height', h);
+    queueStyleOp(ops, el, 'min-height', h);
+    queueStyleOp(ops, el, 'max-height', h);
   }
 
-  function hideBannerAndReclaimLayout() {
-    injectLockStyle();
-    if (!isChatPath(window.location.pathname)) return;
+  let patchedMainEl = null;
+  let patchedSidebarEl = null;
+  let patchedViewportKey = '';
 
-    document.documentElement.style.setProperty('--header-height', '0px', 'important');
+  function isLayoutHealthy() {
+    if (!isChatPath(window.location.pathname)) return true;
+    if (!patchedMainEl || !patchedMainEl.isConnected) return false;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const viewportKey = `${vw}x${vh}`;
+    if (patchedViewportKey !== viewportKey) return false;
+
+    const banner = document.querySelector('div[role="banner"]');
+    if (banner && banner.getBoundingClientRect().height > 1) return false;
+
+    const mainRect = patchedMainEl.getBoundingClientRect();
+    if (mainRect.width <= 0 || mainRect.top > 2) return false;
+
+    if (Math.abs(mainRect.height - vh) > 3) return false;
+
+    const isSplit = mainRect.left >= 180;
+    if (isSplit) {
+      if (patchedSidebarEl && patchedSidebarEl.isConnected) {
+        const sRect = patchedSidebarEl.getBoundingClientRect();
+        if (Math.abs(sRect.height - vh) > 3) return false;
+      } else {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function hideBannerAndReclaimLayout(force) {
+    syncLockStyle();
+    if (!isChatPath(window.location.pathname)) {
+      patchedMainEl = null;
+      patchedSidebarEl = null;
+      return;
+    }
+
+    if (!force && isLayoutHealthy()) {
+      return;
+    }
+
+    // Write phase 0: collapse banner & reset root header variable.
+    setImportantIfChanged(document.documentElement, '--header-height', '0px');
     if (document.body) {
-      document.body.style.setProperty('--header-height', '0px', 'important');
+      setImportantIfChanged(document.body, '--header-height', '0px');
     }
 
     const banners = document.querySelectorAll('div[role="banner"]');
     for (const banner of banners) {
-      banner.style.setProperty('display', 'none', 'important');
-      banner.style.setProperty('height', '0px', 'important');
-      banner.style.setProperty('min-height', '0px', 'important');
-      banner.style.setProperty('max-height', '0px', 'important');
-      banner.style.setProperty('overflow', 'hidden', 'important');
-      banner.style.setProperty('visibility', 'hidden', 'important');
-      banner.style.setProperty('pointer-events', 'none', 'important');
+      setImportantIfChanged(banner, 'display', 'none');
+      setImportantIfChanged(banner, 'height', '0px');
+      setImportantIfChanged(banner, 'min-height', '0px');
+      setImportantIfChanged(banner, 'max-height', '0px');
+      setImportantIfChanged(banner, 'overflow', 'hidden');
+      setImportantIfChanged(banner, 'visibility', 'hidden');
+      setImportantIfChanged(banner, 'pointer-events', 'none');
     }
 
     if (!document.body) return;
@@ -235,21 +431,28 @@
     }
 
     if (mainEl) {
-      collectShallowBfs(mainEl, 8, seen, skeleton);
+      collectShallowBfs(mainEl, 6, seen, skeleton);
     }
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
 
-    for (const el of skeleton) {
-      let cs = window.getComputedStyle(el);
+    // FastDOM Read Phase 1A: read computed styles & rects for all skeleton nodes with ZERO writes.
+    const topOps = [];
+    const skeletonSnapshots = [];
+    let anyTopOffsetChanged = false;
+
+    for (let i = 0; i < skeleton.length; i += 1) {
+      const el = skeleton[i];
+      const cs = window.getComputedStyle(el);
       const headerVar = cs.getPropertyValue('--header-height').trim();
       if (headerVar && headerVar !== '0px') {
-        el.style.setProperty('--header-height', '0px', 'important');
+        queueStyleOp(topOps, el, '--header-height', '0px');
       }
 
-      let rect = el.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
       if (rect.width <= 0 && rect.height <= 0) continue;
+      skeletonSnapshots.push({ el, cs, rect });
 
       const isTopLevel =
         rect.width >= vw - 20 ||
@@ -260,26 +463,32 @@
         const padTop = parseFloat(cs.paddingTop) || 0;
         const marginTop = parseFloat(cs.marginTop) || 0;
         const topVal = parseFloat(cs.top) || 0;
-        let changedTop = false;
 
         if (rect.top >= 50 && rect.top <= 62 && topVal >= 50 && topVal <= 62) {
-          el.style.setProperty('top', '0px', 'important');
-          changedTop = true;
+          queueStyleOp(topOps, el, 'top', '0px');
+          anyTopOffsetChanged = true;
         }
         if (padTop >= 50 && padTop <= 62) {
-          el.style.setProperty('padding-top', '0px', 'important');
-          changedTop = true;
+          queueStyleOp(topOps, el, 'padding-top', '0px');
+          anyTopOffsetChanged = true;
         }
         if (marginTop >= 50 && marginTop <= 62) {
-          el.style.setProperty('margin-top', '0px', 'important');
-          changedTop = true;
-        }
-
-        if (changedTop) {
-          rect = el.getBoundingClientRect();
-          cs = window.getComputedStyle(el);
+          queueStyleOp(topOps, el, 'margin-top', '0px');
+          anyTopOffsetChanged = true;
         }
       }
+    }
+
+    // Write Phase 1A
+    flushStyleOps(topOps);
+
+    // FastDOM Read Phase 1B: reuse snapshots if no top offsets changed; otherwise 1 fresh layout pass.
+    const heightOps = [];
+    for (let i = 0; i < skeletonSnapshots.length; i += 1) {
+      const snap = skeletonSnapshots[i];
+      const el = snap.el;
+      const rect = anyTopOffsetChanged ? el.getBoundingClientRect() : snap.rect;
+      const cs = anyTopOffsetChanged ? window.getComputedStyle(el) : snap.cs;
 
       const T = Math.max(0, Math.round(rect.top));
       const bottomGap = vh - rect.bottom;
@@ -294,53 +503,72 @@
         const maxClamped = near(maxHPx, vh - 56, 6);
 
         if (shortByBanner || hClamped || minClamped) {
-          el.style.setProperty('height', '100vh', 'important');
-          el.style.setProperty('min-height', '100vh', 'important');
-          el.style.setProperty('max-height', '100vh', 'important');
+          queueStyleOp(heightOps, el, 'height', '100vh');
+          queueStyleOp(heightOps, el, 'min-height', '100vh');
+          queueStyleOp(heightOps, el, 'max-height', '100vh');
         } else if (maxClamped) {
-          el.style.setProperty('max-height', '100vh', 'important');
+          queueStyleOp(heightOps, el, 'max-height', '100vh');
         }
       } else if (T > 2 && T <= 32) {
         const expectedGap = T + 56;
         const expectedH = vh - 56 - T * 2;
-        const targetExpr = 'calc(100vh - ' + (T * 2) + 'px)';
+        const targetExpr = `calc(100vh - ${T * 2}px)`;
         const shortByBanner = rect.height >= vh - 140 && Math.abs(bottomGap - expectedGap) <= 8;
         const hClamped = near(hPx, expectedH, 6);
         const minClamped = near(minHPx, expectedH, 6);
         const maxClamped = near(maxHPx, expectedH, 6);
 
         if (shortByBanner) {
-          el.style.setProperty('height', targetExpr, 'important');
-          el.style.setProperty('min-height', targetExpr, 'important');
-          el.style.setProperty('max-height', targetExpr, 'important');
+          queueStyleOp(heightOps, el, 'height', targetExpr);
+          queueStyleOp(heightOps, el, 'min-height', targetExpr);
+          queueStyleOp(heightOps, el, 'max-height', targetExpr);
         } else if (hClamped || minClamped || maxClamped) {
-          if (hClamped) el.style.setProperty('height', targetExpr, 'important');
-          if (minClamped) el.style.setProperty('min-height', targetExpr, 'important');
-          if (maxClamped) el.style.setProperty('max-height', targetExpr, 'important');
+          if (hClamped) queueStyleOp(heightOps, el, 'height', targetExpr);
+          if (minClamped) queueStyleOp(heightOps, el, 'min-height', targetExpr);
+          if (maxClamped) queueStyleOp(heightOps, el, 'max-height', targetExpr);
         }
       }
     }
 
-    if (mainEl) {
-      const initialMainRect = mainEl.getBoundingClientRect();
-      let rightPaneRoot = mainEl;
-      let splitContainer = mainEl.parentElement;
+    // Write Phase 1B
+    flushStyleOps(heightOps);
 
-      while (splitContainer && splitContainer !== document.body && splitContainer !== document.documentElement) {
+    if (mainEl) {
+      // FastDOM Read Phase 2: measure split container, pruned main wrappers, and sidebar BEFORE mutating.
+      const initialMainRect = mainEl.getBoundingClientRect();
+      if (initialMainRect.width < 260 || initialMainRect.height < 180) {
+        return;
+      }
+      const paneOps = [];
+      let rightPaneRoot = mainEl;
+      let rightPaneLeft = initialMainRect.left;
+      let splitContainer = mainEl.parentElement;
+      const paneHeightExpr = '100vh';
+
+      while (
+        splitContainer &&
+        splitContainer !== document.body &&
+        splitContainer !== document.documentElement
+      ) {
         const ancRect = splitContainer.getBoundingClientRect();
         const wrapsOnlyRightPane =
           ancRect.left >= initialMainRect.left - 32 &&
           ancRect.width <= initialMainRect.width + 64;
         if (wrapsOnlyRightPane) {
-          stripOuterCardBox(splitContainer);
+          collectStripOuterCardBoxOps(splitContainer, paneHeightExpr, paneOps);
           rightPaneRoot = splitContainer;
+          rightPaneLeft = Math.min(rightPaneLeft, ancRect.left);
           splitContainer = splitContainer.parentElement;
         } else {
           break;
         }
       }
 
-      if (splitContainer && splitContainer !== document.body && splitContainer !== document.documentElement) {
+      if (
+        splitContainer &&
+        splitContainer !== document.body &&
+        splitContainer !== document.documentElement
+      ) {
         const pCs = window.getComputedStyle(splitContainer);
         const pt = parseFloat(pCs.paddingTop) || 0;
         const pr = parseFloat(pCs.paddingRight) || 0;
@@ -349,18 +577,22 @@
         const gapVal = parseFloat(pCs.gap) || 0;
         const colGapVal = parseFloat(pCs.columnGap) || 0;
 
-        if (pt >= 4 && pt <= 28) splitContainer.style.setProperty('padding-top', '0px', 'important');
-        if (pr >= 4 && pr <= 28) splitContainer.style.setProperty('padding-right', '0px', 'important');
-        if (pb >= 4 && pb <= 28) splitContainer.style.setProperty('padding-bottom', '0px', 'important');
-        if (pl >= 4 && pl <= 28) splitContainer.style.setProperty('padding-left', '0px', 'important');
-        if (gapVal >= 4 && gapVal <= 28) splitContainer.style.setProperty('gap', '0px', 'important');
-        if (colGapVal >= 4 && colGapVal <= 28) splitContainer.style.setProperty('column-gap', '0px', 'important');
+        if (pt >= 4 && pt <= 28) queueStyleOp(paneOps, splitContainer, 'padding-top', '0px');
+        if (pr >= 4 && pr <= 28) queueStyleOp(paneOps, splitContainer, 'padding-right', '0px');
+        if (pb >= 4 && pb <= 28) queueStyleOp(paneOps, splitContainer, 'padding-bottom', '0px');
+        if (pl >= 4 && pl <= 28) queueStyleOp(paneOps, splitContainer, 'padding-left', '0px');
+        if (gapVal >= 4 && gapVal <= 28) queueStyleOp(paneOps, splitContainer, 'gap', '0px');
+        if (colGapVal >= 4 && colGapVal <= 28) {
+          queueStyleOp(paneOps, splitContainer, 'column-gap', '0px');
+        }
       }
 
-      stripOuterCardBox(mainEl);
+      collectStripOuterCardBoxOps(mainEl, paneHeightExpr, paneOps);
 
-      const mainRect = mainEl.getBoundingClientRect();
-
+      // Pruned BFS inside mainEl: never descend into small subtrees (messages/headers/buttons),
+      // avoiding exponential WebKit flexbox layout thrashing.
+      const minWrapperWidth = initialMainRect.width * 0.55;
+      const minWrapperHeight = vh * 0.55;
       const descSeen = new Set([mainEl]);
       const descQueue = [];
       for (const child of mainEl.children) {
@@ -370,15 +602,23 @@
       }
 
       let dHead = 0;
-      while (dHead < descQueue.length) {
+      let descVisited = 0;
+      const maxDescVisited = 200;
+      while (dHead < descQueue.length && descVisited < maxDescVisited) {
         const { el: desc, depth } = descQueue[dHead];
         dHead += 1;
         if (!desc || descSeen.has(desc) || shouldSkipSubtree(desc)) continue;
         descSeen.add(desc);
+        descVisited += 1;
 
         const dRect = desc.getBoundingClientRect();
-        if (dRect.width >= mainRect.width * 0.55 && dRect.top <= 28 && dRect.bottom >= vh - 88) {
-          stripOuterCardBox(desc);
+        const isZeroBox = dRect.width === 0 && dRect.height === 0;
+        if (!isZeroBox && (dRect.width < minWrapperWidth || dRect.height < minWrapperHeight)) {
+          continue;
+        }
+
+        if (dRect.width >= minWrapperWidth && dRect.top <= 28 && dRect.bottom >= vh - 88) {
+          collectStripOuterCardBoxOps(desc, paneHeightExpr, paneOps);
         }
 
         if (depth < 16) {
@@ -390,7 +630,8 @@
         }
       }
 
-      const rightPaneLeft = Math.min(rightPaneRoot.getBoundingClientRect().left, mainRect.left);
+      patchedSidebarEl = null;
+
       if (rightPaneLeft >= 180) {
         const leftTargets = new Set();
 
@@ -413,11 +654,14 @@
         }
 
         for (const leftEl of leftTargets) {
-          leftEl.style.setProperty('margin', '0px', 'important');
-          leftEl.style.setProperty('border-radius', '0px', 'important');
-          leftEl.style.setProperty('height', 'calc(100vh - 40px)', 'important');
-          leftEl.style.setProperty('min-height', 'calc(100vh - 40px)', 'important');
-          leftEl.style.setProperty('max-height', 'calc(100vh - 40px)', 'important');
+          if (!patchedSidebarEl) {
+            patchedSidebarEl = leftEl;
+          }
+          queueStyleOp(paneOps, leftEl, 'margin', '0px');
+          queueStyleOp(paneOps, leftEl, 'border-radius', '0px');
+          queueStyleOp(paneOps, leftEl, 'height', '100vh');
+          queueStyleOp(paneOps, leftEl, 'min-height', '100vh');
+          queueStyleOp(paneOps, leftEl, 'max-height', '100vh');
 
           const lSeen = new Set([leftEl]);
           const lList = [];
@@ -426,245 +670,237 @@
             if (inner === leftEl) continue;
             const iRect = inner.getBoundingClientRect();
             if (iRect.width > 0 && iRect.right <= rightPaneLeft + 8 && iRect.height >= vh - 140) {
-              inner.style.setProperty('margin', '0px', 'important');
-              inner.style.setProperty('border-radius', '0px', 'important');
-              if (iRect.height > vh - 42) {
-                inner.style.setProperty('height', 'calc(100vh - 40px)', 'important');
-                inner.style.setProperty('min-height', 'calc(100vh - 40px)', 'important');
-                inner.style.setProperty('max-height', 'calc(100vh - 40px)', 'important');
+              queueStyleOp(paneOps, inner, 'margin', '0px');
+              queueStyleOp(paneOps, inner, 'border-radius', '0px');
+              if (iRect.height < vh - 2 || iRect.height > vh + 2) {
+                queueStyleOp(paneOps, inner, 'height', '100vh');
+                queueStyleOp(paneOps, inner, 'min-height', '100vh');
+                queueStyleOp(paneOps, inner, 'max-height', '100vh');
               }
             }
           }
         }
       }
+
+      // Write Phase 2: apply all split/main/sidebar style fixes in a single un-interleaved batch.
+      flushStyleOps(paneOps);
+
+      if (rightPaneLeft >= 180) {
+        mainEl.classList.add('chathub-pane-divider');
+      } else {
+        mainEl.classList.remove('chathub-pane-divider');
+      }
+
+      patchedMainEl = mainEl;
+      patchedViewportKey = `${vw}x${vh}`;
+      flattenChatPaneCards();
     }
   }
 
-  // Option C: 40px Sidebar Footer Bar (closed Shadow DOM)
-  function detectDarkTheme() {
-    const html = document.documentElement;
-    const body = document.body;
-    if (html && html.classList.contains('__fb-dark-mode')) return true;
-    if (body && body.classList.contains('__fb-dark-mode')) return true;
-    return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  }
+  // FastDOM edge-to-edge card flattener: removes Messenger's floating rounded-card gray
+  // margins/padding/border-radius/shadow on both the active chat pane and right info panel
+  // after lazy React hydration or chat-to-chat SPA switches (<0.5ms, skips message grid).
+  const PANE_EDGE_PROPS = [
+    ['paddingTop', 'padding-top'],
+    ['paddingRight', 'padding-right'],
+    ['paddingBottom', 'padding-bottom'],
+    ['paddingLeft', 'padding-left'],
+    ['marginTop', 'margin-top'],
+    ['marginRight', 'margin-right'],
+    ['marginBottom', 'margin-bottom'],
+    ['marginLeft', 'margin-left'],
+    ['gap', 'gap'],
+    ['columnGap', 'column-gap'],
+    ['rowGap', 'row-gap'],
+  ];
 
-  function isOpaqueBackground(bg) {
-    if (!bg || bg === 'transparent') return false;
-    const rgbaMatch = /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)$/i.exec(bg);
-    if (rgbaMatch) {
-      return parseFloat(rgbaMatch[1]) > 0.9;
-    }
-    return /^rgb\(/i.test(bg);
-  }
-
-  function findLeftSidebarNav(mainEl) {
-    const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : Infinity;
-    const navEls = document.querySelectorAll('div[role="navigation"]');
-    for (const navEl of navEls) {
-      const rect = navEl.getBoundingClientRect();
-      if (rect.width >= 180 && rect.right <= mainLeft + 16 && rect.height >= window.innerHeight - 100) {
-        return navEl;
+  function collectInsetAndSpacingStripOps(el, cs, ops) {
+    for (let i = 0; i < PANE_EDGE_PROPS.length; i += 1) {
+      const [prop, cssName] = PANE_EDGE_PROPS[i];
+      const val = parseFloat(cs[prop]) || 0;
+      if (val >= 4 && val <= 32) {
+        queueStyleOp(ops, el, cssName, '0px');
       }
     }
-    return null;
-  }
-
-  function sampleSidebarSurfaceColor(navEl, isDark) {
-    let cur = navEl;
-    while (cur && cur !== document.documentElement) {
-      const bg = window.getComputedStyle(cur).backgroundColor;
-      if (isOpaqueBackground(bg)) {
-        return bg;
+    if (cs.position === 'absolute') {
+      const insetProps = [
+        ['top', 'top'],
+        ['right', 'right'],
+        ['bottom', 'bottom'],
+        ['left', 'left'],
+      ];
+      for (let i = 0; i < insetProps.length; i += 1) {
+        const [prop, cssName] = insetProps[i];
+        const val = parseFloat(cs[prop]) || 0;
+        if (val >= 4 && val <= 32) {
+          queueStyleOp(ops, el, cssName, '0px');
+        }
       }
-      cur = cur.parentElement;
     }
-    if (document.body) {
-      const bodyBg = window.getComputedStyle(document.body).backgroundColor;
-      if (isOpaqueBackground(bodyBg)) return bodyBg;
-    }
-    return isDark ? '#242526' : '#ffffff';
   }
 
-  const HOST_ID = 'messenger-mac-logout-host';
-  let hostEl = null;
-  let barEl = null;
+  function hasNonZeroBorderRadius(cs) {
+    return (
+      (parseFloat(cs.borderTopLeftRadius) || 0) >= 4 ||
+      (parseFloat(cs.borderTopRightRadius) || 0) >= 4 ||
+      (parseFloat(cs.borderBottomLeftRadius) || 0) >= 4 ||
+      (parseFloat(cs.borderBottomRightRadius) || 0) >= 4
+    );
+  }
+
+  function flattenChatPaneCards() {
+    if (!isChatPath(window.location.pathname)) return false;
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    if (!mainEl) return false;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const minCardWidth = 220;
+
+    // FastDOM Read Phase: inspect only full-height outer pane wrappers above the message grid.
+    // Strict invariant: `rect.top <= 28 && rect.bottom >= vh - 36` guarantees we ONLY touch
+    // outer floating cards & their backdrop wrappers, NEVER the inner message scroller (top >= 52,
+    // bottom <= vh - 52) or header/composer bars.
+    const ops = [];
+    const seen = new Set();
+    const queue = [{ el: mainEl, depth: 0 }];
+    let head = 0;
+    let visited = 0;
+    const maxVisited = 96;
+    let foundFloatingCard = false;
+
+    while (head < queue.length && visited < maxVisited) {
+      const { el, depth } = queue[head];
+      head += 1;
+      if (!el || seen.has(el)) continue;
+      if (el !== mainEl && shouldSkipSubtree(el)) continue;
+      const role = el.getAttribute('role');
+      if (role === 'navigation' || role === 'textbox' || el.getAttribute('contenteditable') === 'true') {
+        continue;
+      }
+      seen.add(el);
+      visited += 1;
+
+      const rect = el.getBoundingClientRect();
+      const isZeroBox = rect.width === 0 && rect.height === 0;
+      if (!isZeroBox && (rect.width < minCardWidth || rect.top > 28 || rect.bottom < vh - 36)) {
+        continue;
+      }
+
+      if (!isZeroBox) {
+        const cs = window.getComputedStyle(el);
+        const rounded = hasNonZeroBorderRadius(cs);
+        const shadowed = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+        const hasOuterGap =
+          rect.top >= 4 ||
+          rect.bottom <= vh - 4 ||
+          (rect.right >= vw - 36 && rect.right <= vw - 4);
+
+        if (rounded || shadowed || hasOuterGap) {
+          if (rounded || shadowed) {
+            foundFloatingCard = true;
+          }
+          // Strip outer margins/insets on the card itself, preserving its internal content padding.
+          const marginProps = [
+            ['marginTop', 'margin-top'],
+            ['marginRight', 'margin-right'],
+            ['marginBottom', 'margin-bottom'],
+            ['marginLeft', 'margin-left'],
+          ];
+          for (let i = 0; i < marginProps.length; i += 1) {
+            const [prop, cssName] = marginProps[i];
+            const val = parseFloat(cs[prop]) || 0;
+            if (val >= 4 && val <= 32) {
+              queueStyleOp(ops, el, cssName, '0px');
+            }
+          }
+          if (rounded) {
+            queueStyleOp(ops, el, 'border-radius', '0px');
+          }
+          if (shadowed) {
+            queueStyleOp(ops, el, 'box-shadow', 'none');
+          }
+          if (rect.height < vh - 2 || rect.top >= 4 || rect.bottom <= vh - 4) {
+            queueStyleOp(ops, el, 'height', '100vh');
+            queueStyleOp(ops, el, 'min-height', '100vh');
+            queueStyleOp(ops, el, 'max-height', '100vh');
+          }
+
+          // Strip gray backdrop padding/gap on outer wrapper ancestors up to mainEl.parentElement.
+          let anc = el.parentElement;
+          let steps = 0;
+          while (
+            anc &&
+            anc !== document.body &&
+            anc !== document.documentElement &&
+            steps < 12
+          ) {
+            const ancCs = window.getComputedStyle(anc);
+            collectInsetAndSpacingStripOps(anc, ancCs, ops);
+            if (hasNonZeroBorderRadius(ancCs)) {
+              queueStyleOp(ops, anc, 'border-radius', '0px');
+            }
+            if (ancCs.boxShadow && ancCs.boxShadow !== 'none') {
+              queueStyleOp(ops, anc, 'box-shadow', 'none');
+            }
+            if (anc === mainEl.parentElement) break;
+            anc = anc.parentElement;
+            steps += 1;
+          }
+        }
+      }
+
+      if (depth < 14) {
+        const children = el.children;
+        for (let i = 0; i < children.length; i += 1) {
+          const child = children[i];
+          if (!shouldSkipSubtree(child)) {
+            queue.push({ el: child, depth: depth + 1 });
+          }
+        }
+      }
+    }
+
+    // FastDOM Write Phase: flush all card-flattening styles in one pass.
+    if (ops.length > 0) {
+      flushStyleOps(ops);
+    }
+
+    const mainRect = mainEl.getBoundingClientRect();
+    if (mainRect.left >= 180) {
+      mainEl.classList.add('chathub-pane-divider');
+    } else {
+      mainEl.classList.remove('chathub-pane-divider');
+    }
+
+    return foundFloatingCard || ops.length > 0;
+  }
+
+  let cardFlattenTimer = null;
+
+  function scheduleCardFlatten(delayMs, followUpDelays) {
+    if (cardFlattenTimer) {
+      clearTimeout(cardFlattenTimer);
+    }
+    const remaining = Array.isArray(followUpDelays) ? followUpDelays.slice() : [];
+    cardFlattenTimer = setTimeout(() => {
+      cardFlattenTimer = null;
+      flattenChatPaneCards();
+      if (remaining.length > 0) {
+        const nextDelay = remaining.shift();
+        scheduleCardFlatten(nextDelay, remaining);
+      }
+    }, delayMs);
+  }
+
+  // Logout & connection status now live in ChatHub's unified macOS top bar.
   let observedMainEl = null;
   let mainResizeObserver = null;
 
-  function ensureFooterMounted() {
-    const parent = document.documentElement || document.body;
-    if (!parent) return;
-
-    if (!hostEl) {
-      hostEl = document.createElement('div');
-      hostEl.id = HOST_ID;
-      hostEl.style.position = 'fixed';
-      hostEl.style.left = '0px';
-      hostEl.style.bottom = '0px';
-      hostEl.style.height = '40px';
-      hostEl.style.zIndex = '2147483647';
-      hostEl.style.pointerEvents = 'auto';
-
-      const shadow = hostEl.attachShadow({ mode: 'closed' });
-      const style = document.createElement('style');
-      style.textContent = `
-        :host {
-          all: initial;
-          position: fixed;
-          left: 0;
-          bottom: 0;
-          height: 40px;
-          z-index: 2147483647;
-          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
-        }
-
-        .footer-bar {
-          box-sizing: border-box;
-          width: 100%;
-          height: 40px;
-          padding: 0 12px;
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-          user-select: none;
-          transition: background-color 0.15s ease, border-color 0.15s ease;
-        }
-
-        .footer-bar[data-theme="dark"] {
-          background: #242526;
-          color: #b0b3b8;
-          border-top: 1px solid rgba(255, 255, 255, 0.10);
-          border-right: 1px solid rgba(255, 255, 255, 0.10);
-        }
-
-        .footer-bar[data-theme="light"] {
-          background: #ffffff;
-          color: #65676b;
-          border-top: 1px solid rgba(0, 0, 0, 0.10);
-          border-right: 1px solid rgba(0, 0, 0, 0.10);
-        }
-
-        .footer-bar[data-split="false"] {
-          border-right: none;
-        }
-
-        .status {
-          display: inline-flex;
-          align-items: center;
-          gap: 7px;
-          min-width: 0;
-          font-size: 12.5px;
-          font-weight: 500;
-          line-height: 1;
-        }
-
-        .status-dot {
-          width: 8px;
-          height: 8px;
-          border-radius: 999px;
-          background: #31a24c;
-          flex-shrink: 0;
-        }
-
-        .status-text {
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-
-        .logout-btn {
-          all: unset;
-          box-sizing: border-box;
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          height: 28px;
-          padding: 0 10px;
-          border-radius: 7px;
-          font-size: 12.5px;
-          font-weight: 500;
-          line-height: 1;
-          cursor: pointer;
-          flex-shrink: 0;
-          background: transparent;
-          transition: background-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
-        }
-
-        .footer-bar[data-theme="dark"] .logout-btn {
-          color: #e4e6eb;
-        }
-
-        .footer-bar[data-theme="dark"] .logout-btn:hover {
-          background: rgba(255, 92, 92, 0.15);
-          color: #ff6b6b;
-        }
-
-        .footer-bar[data-theme="light"] .logout-btn {
-          color: #1c1e21;
-        }
-
-        .footer-bar[data-theme="light"] .logout-btn:hover {
-          background: rgba(217, 48, 37, 0.10);
-          color: #d93025;
-        }
-
-        .logout-btn:active {
-          transform: scale(0.97);
-        }
-
-        .logout-btn:focus-visible {
-          outline: 2px solid #0a84ff;
-          outline-offset: 1px;
-        }
-
-        svg {
-          width: 14px;
-          height: 14px;
-          flex-shrink: 0;
-        }
-      `;
-
-      barEl = document.createElement('div');
-      barEl.className = 'footer-bar';
-      barEl.setAttribute('data-theme', 'dark');
-      barEl.setAttribute('data-split', 'true');
-
-      const statusEl = document.createElement('div');
-      statusEl.className = 'status';
-      statusEl.innerHTML = '<span class="status-dot" aria-hidden="true"></span><span class="status-text">Đã kết nối</span>';
-
-      const buttonEl = document.createElement('button');
-      buttonEl.type = 'button';
-      buttonEl.className = 'logout-btn';
-      buttonEl.title = 'Đăng xuất Facebook';
-      buttonEl.setAttribute('aria-label', 'Đăng xuất Facebook');
-      buttonEl.innerHTML = `
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-          <polyline points="16 17 21 12 16 7"/>
-          <line x1="21" y1="12" x2="9" y2="12"/>
-        </svg>
-        <span>Đăng xuất</span>
-      `;
-      buttonEl.addEventListener('click', (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (window.ipc && typeof window.ipc.postMessage === 'function') {
-          window.ipc.postMessage(JSON.stringify({ token: IPC_TOKEN, action: 'logout' }));
-        }
-      });
-
-      barEl.appendChild(statusEl);
-      barEl.appendChild(buttonEl);
-      shadow.appendChild(style);
-      shadow.appendChild(barEl);
-    }
-
-    if (!hostEl.isConnected) {
-      parent.appendChild(hostEl);
-    }
+  function updateOnlineStatusUi() {
+    sendIpc({ action: 'connection_state', online: navigator.onLine !== false });
   }
 
   function attachMainObserver(mainEl) {
@@ -677,40 +913,275 @@
     observedMainEl = mainEl;
     if (!mainEl) return;
 
-    mainResizeObserver = new ResizeObserver(scheduleSync);
+    mainResizeObserver = new ResizeObserver(() => {
+      scheduleSync(false);
+      scheduleInfoPanelSync(100);
+    });
     mainResizeObserver.observe(mainEl);
   }
 
+  let cachedInfoPanelEl = null;
+  let infoPanelTimer = null;
+
+  const INFO_PANEL_MARKERS = [
+    'thông tin về đoạn chat',
+    'tùy chỉnh đoạn chat',
+    'file phương tiện và file',
+    'quyền riêng tư và hỗ trợ',
+    'chat info',
+    'customize chat',
+    'media, files',
+    'privacy & support',
+  ];
+
+  function matchesInfoPanelGeometry(el, vw, vh) {
+    if (!el || !el.isConnected) return false;
+    const w = el.offsetWidth;
+    if (w < 220 || w > 440) return false;
+    const h = el.offsetHeight;
+    if (h < vh * 0.55) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.left < vw - 160 && rect.right >= vw - 36 && rect.top <= 72;
+  }
+
+  // Lightweight marker check on buttons/headings only — never calls textContent on full chat DOM.
+  function elementHasInfoPanelMarkers(el) {
+    const controls = el.querySelectorAll('[role="button"], button, [role="heading"], h2, h3, h4');
+    const limit = Math.min(controls.length, 48);
+    for (let i = 0; i < limit; i += 1) {
+      const node = controls[i];
+      if (!node || node.childElementCount > 10) continue;
+      const txt = (node.textContent || '').trim().toLowerCase();
+      if (!txt || txt.length > 96) continue;
+      if (INFO_PANEL_MARKERS.some((m) => txt.includes(m))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findMessengerInfoToggleButton() {
+    const labelPatterns = [
+      'thông tin về cuộc trò chuyện',
+      'thông tin về đoạn chat',
+      'đóng thông tin',
+      'mở thông tin',
+      'conversation information',
+      'chat information',
+      'toggle conversation',
+    ];
+    const mainEl = (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) || document.querySelector('div[role="main"]');
+    if (!mainEl) return null;
+    const buttons = mainEl.querySelectorAll('[role="button"], button');
+    for (const btn of buttons) {
+      if (btn.id === 'chathub-close-info-btn') continue;
+      const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+      if (!label) continue;
+      if (labelPatterns.some((p) => label.includes(p))) {
+        const rect = btn.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && rect.top <= 96) {
+          return btn;
+        }
+      }
+    }
+
+    // Fallback: rightmost header action button in the active conversation top bar.
+    const openPanel = findMessengerInfoPanel();
+    const headerMaxRight = openPanel
+      ? openPanel.getBoundingClientRect().left + 8
+      : window.innerWidth;
+    let rightmost = null;
+    let maxRight = -1;
+    for (const btn of buttons) {
+      if (btn.id === 'chathub-close-info-btn') continue;
+      const rect = btn.getBoundingClientRect();
+      if (
+        rect.top >= 0 &&
+        rect.top <= 72 &&
+        rect.width >= 20 &&
+        rect.width <= 48 &&
+        rect.height >= 20 &&
+        rect.height <= 48 &&
+        rect.right > maxRight &&
+        rect.right <= headerMaxRight
+      ) {
+        maxRight = rect.right;
+        rightmost = btn;
+      }
+    }
+    return rightmost;
+  }
+
+  function toggleMessengerInfoPanel() {
+    const btn = findMessengerInfoToggleButton();
+    if (!btn) return false;
+    try {
+      btn.click();
+      scheduleInfoPanelSync(120, [320, 650]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  window.__chathubToggleInfoPanel = toggleMessengerInfoPanel;
+
+  function findMessengerInfoPanel() {
+    if (!isChatPath(window.location.pathname)) {
+      cachedInfoPanelEl = null;
+      return null;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    if (cachedInfoPanelEl && matchesInfoPanelGeometry(cachedInfoPanelEl, vw, vh)) {
+      return cachedInfoPanelEl;
+    }
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    if (!mainEl) {
+      cachedInfoPanelEl = null;
+      return null;
+    }
+
+    // Fast path 1: Semantic complementary landmark inside main or document.
+    const comp =
+      mainEl.querySelector('div[role="complementary"]') ||
+      document.querySelector('div[role="complementary"]');
+    if (comp && matchesInfoPanelGeometry(comp, vw, vh) && elementHasInfoPanelMarkers(comp)) {
+      cachedInfoPanelEl = comp;
+      return comp;
+    }
+
+    // Fast path 2: Shallow BFS over layout wrappers only (skips message grids & forms,
+    // never enumerates all <div> elements inside mainEl).
+    const queue = [{ el: mainEl, branchDepth: 0, totalDepth: 0 }];
+    if (mainEl.parentElement && mainEl.parentElement !== document.body) {
+      for (const sib of mainEl.parentElement.children) {
+        if (sib !== mainEl && !shouldSkipSubtree(sib)) {
+          queue.push({ el: sib, branchDepth: 1, totalDepth: 1 });
+        }
+      }
+    }
+
+    let head = 0;
+    let visited = 0;
+    const maxVisited = 64;
+    let best = null;
+    let bestArea = Infinity;
+
+    while (head < queue.length && visited < maxVisited) {
+      const { el, branchDepth, totalDepth } = queue[head];
+      head += 1;
+      if (!el || el.nodeType !== 1) continue;
+      if (el !== mainEl && shouldSkipSubtree(el)) continue;
+      const role = el.getAttribute('role');
+      if (role === 'navigation' || role === 'textbox' || el.getAttribute('contenteditable') === 'true') {
+        continue;
+      }
+      visited += 1;
+
+      if (el !== mainEl && matchesInfoPanelGeometry(el, vw, vh) && elementHasInfoPanelMarkers(el)) {
+        const area = el.offsetWidth * el.offsetHeight;
+        if (area < bestArea) {
+          bestArea = area;
+          best = el;
+        }
+      }
+
+      if (branchDepth >= 4 || totalDepth >= 10) continue;
+      const children = el.children;
+      const nextBranchDepth = children.length > 1 ? branchDepth + 1 : branchDepth;
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!shouldSkipSubtree(child)) {
+          queue.push({ el: child, branchDepth: nextBranchDepth, totalDepth: totalDepth + 1 });
+        }
+      }
+    }
+
+    cachedInfoPanelEl = best;
+    return best;
+  }
+
+  function syncInfoPanelCloseButton() {
+    const existing = document.getElementById('chathub-close-info-btn');
+    if (!isChatPath(window.location.pathname)) {
+      cachedInfoPanelEl = null;
+      if (existing) existing.remove();
+      return false;
+    }
+
+    // O(1) steady-state check when panel is already cached and button is still attached.
+    if (
+      cachedInfoPanelEl &&
+      existing &&
+      existing.parentElement === cachedInfoPanelEl &&
+      matchesInfoPanelGeometry(cachedInfoPanelEl, window.innerWidth, window.innerHeight)
+    ) {
+      return true;
+    }
+
+    const panel = findMessengerInfoPanel();
+    if (!panel) {
+      if (existing) existing.remove();
+      return false;
+    }
+
+    if (window.getComputedStyle(panel).position === 'static') {
+      panel.style.position = 'relative';
+    }
+
+    let btn = existing;
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.id = 'chathub-close-info-btn';
+      btn.type = 'button';
+      btn.title = 'Ẩn thông tin đoạn chat (⌘I)';
+      btn.setAttribute('aria-label', 'Ẩn thông tin đoạn chat');
+      btn.innerHTML =
+        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleMessengerInfoPanel();
+      });
+    }
+
+    if (btn.parentElement !== panel) {
+      panel.appendChild(btn);
+    }
+    panel.classList.add('chathub-pane-divider');
+    flattenChatPaneCards();
+    return true;
+  }
+
+  // Bounded follow-up retries handle cold React lazy-load (>140ms) with 0 hot-path cost:
+  // stops immediately on the first pass that attaches the close button.
+  function scheduleInfoPanelSync(delayMs, followUpDelays) {
+    if (infoPanelTimer) {
+      clearTimeout(infoPanelTimer);
+    }
+    const remaining = Array.isArray(followUpDelays) ? followUpDelays.slice() : [];
+    infoPanelTimer = setTimeout(() => {
+      infoPanelTimer = null;
+      const attached = syncInfoPanelCloseButton();
+      if (!attached && remaining.length > 0) {
+        const nextDelay = remaining.shift();
+        scheduleInfoPanelSync(nextDelay, remaining);
+      }
+    }, delayMs);
+  }
+
   function syncFooter() {
-    ensureFooterMounted();
-    if (!hostEl || !barEl) return;
-
-    const isDark = detectDarkTheme();
-    const visible = isChatPath(window.location.pathname);
-    hostEl.style.display = visible ? 'block' : 'none';
-    barEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
-
-    const mainEl = document.querySelector('div[role="main"]');
+    const existing = document.getElementById('messenger-mac-logout-host');
+    if (existing) existing.remove();
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
     attachMainObserver(mainEl);
-
-    const navEl = findLeftSidebarNav(mainEl);
-    barEl.style.backgroundColor = sampleSidebarSurfaceColor(navEl, isDark);
-
-    let sidebarWidth = 0;
-    if (navEl) {
-      sidebarWidth = navEl.getBoundingClientRect().right;
-    } else if (mainEl) {
-      sidebarWidth = Math.ceil(mainEl.getBoundingClientRect().left);
-    }
-
-    if (sidebarWidth >= 180) {
-      hostEl.style.width = `${sidebarWidth}px`;
-      barEl.setAttribute('data-split', 'true');
-      return;
-    }
-
-    hostEl.style.width = '100%';
-    barEl.setAttribute('data-split', 'false');
   }
 
   function enforceSpaRoute() {
@@ -724,17 +1195,120 @@
     return true;
   }
 
+  const USER_QUIET_WINDOW_MS = 700;
+  let lastUserActivityTs = 0;
+  let deferredUnreadTimer = null;
+  let cachedThreadListRoot = null;
+  let observedThreadListRoot = null;
+  let threadListObserver = null;
   let lastSentUnreadCount = -1;
 
-  function hasUnreadBlueDot(rowEl) {
+  function markUserActivity() {
+    lastUserActivityTs = performance.now();
+  }
+
+  window.addEventListener('keydown', markUserActivity, { passive: true, capture: true });
+  window.addEventListener('input', markUserActivity, { passive: true, capture: true });
+  window.addEventListener('wheel', markUserActivity, { passive: true, capture: true });
+
+  function attachThreadListObserver(rootEl) {
+    if (!rootEl || rootEl === document || observedThreadListRoot === rootEl) return;
+    if (threadListObserver) {
+      threadListObserver.disconnect();
+    }
+    observedThreadListRoot = rootEl;
+    threadListObserver = new MutationObserver(() => {
+      scheduleUnreadSync(800);
+    });
+    threadListObserver.observe(rootEl, { childList: true, subtree: true });
+  }
+
+  let cachedChatsRailEl = null;
+
+  function parseChatsControlBadge(el) {
+    const label = (el.getAttribute('aria-label') || '').toLowerCase();
+    const isChatsControl =
+      label.includes('chats') ||
+      label.includes('đoạn chat') ||
+      el.getAttribute('href') === '/messages/';
+    if (!isChatsControl) return null;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.left > 88 || rect.width > 96) return null;
+
+    cachedChatsRailEl = el;
+
+    // Case A: Explicit unread number inside aria-label (e.g., "Chats, 3 unread" / "Đoạn chat, 3 chưa đọc")
+    const labelNum = /(\d+)\s*(\+)?\s*(unread|chưa đọc|tin nhắn mới|new message)/i.exec(label);
+    if (labelNum) {
+      return Number(labelNum[1]) || 0;
+    }
+
+    // Case B: Small numeric pill badge inside the Chats rail button
+    const spans = el.querySelectorAll('span, div');
+    for (const s of spans) {
+      if (s.childElementCount > 0) continue;
+      const txt = (s.textContent || '').trim();
+      if (!/^\d{1,3}\+?$/.test(txt)) continue;
+      const sr = s.getBoundingClientRect();
+      if (sr.width >= 10 && sr.width <= 42 && sr.height >= 10 && sr.height <= 26) {
+        const parsed = parseInt(txt, 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          return parsed;
+        }
+      }
+    }
+    return null;
+  }
+
+  // Priority 1: Check if Messenger left-rail "Chats / Đoạn chat" icon exposes a numeric unread badge.
+  function readNavRailChatsBadge() {
+    if (cachedChatsRailEl && cachedChatsRailEl.isConnected) {
+      const cachedCount = parseChatsControlBadge(cachedChatsRailEl);
+      if (cachedCount !== null) return cachedCount;
+    }
+
+    const directCandidates = document.querySelectorAll(
+      'a[href="/messages/"], a[href^="/messages/?"], [role="tab"]'
+    );
+    for (const el of directCandidates) {
+      const count = parseChatsControlBadge(el);
+      if (count !== null) return count;
+    }
+
+    // Only scan narrow left icon rail(s), never the wide thread list containing hundreds of aria-labels.
+    const navs = document.querySelectorAll('div[role="navigation"]');
+    for (const nav of navs) {
+      if (nav.offsetWidth <= 0 || nav.offsetWidth > 104) continue;
+      const labeled = nav.querySelectorAll('[aria-label]');
+      for (const el of labeled) {
+        const count = parseChatsControlBadge(el);
+        if (count !== null) return count;
+      }
+    }
+    return null;
+  }
+
+  function hasUnreadBlueDot(rowEl, rowRect) {
     const dots = rowEl.querySelectorAll('span, div');
-    const limit = Math.min(dots.length, 40);
-    for (let i = 0; i < limit; i += 1) {
+    const minIndex = Math.max(0, dots.length - 180);
+    const rightHalfThreshold = rowRect ? rowRect.left + rowRect.width * 0.55 : 0;
+
+    // Reverse scan: Messenger places the unread blue dot near the trailing end of each chat row.
+    for (let i = dots.length - 1; i >= minIndex; i -= 1) {
       const el = dots[i];
-      if (!el || el.children.length > 0) continue;
+      if (!el || el.childElementCount > 0) continue;
+      if (el.firstChild && (!el.firstChild.nodeValue || el.firstChild.nodeValue.trim() !== '')) {
+        continue;
+      }
+
+      const w = el.offsetWidth;
+      if (w < 6 || w > 16) continue;
+      const h = el.offsetHeight;
+      if (h < 6 || h > 16 || Math.abs(w - h) > 2) continue;
+
       const rect = el.getBoundingClientRect();
-      if (rect.width < 6 || rect.width > 16 || rect.height < 6 || rect.height > 16) continue;
-      if (Math.abs(rect.width - rect.height) > 2) continue;
+      if (rowRect && rect.left < rightHalfThreshold) continue;
 
       const cs = window.getComputedStyle(el);
       if (cs.backgroundImage && cs.backgroundImage !== 'none') continue;
@@ -756,26 +1330,81 @@
     return false;
   }
 
-  function isRowUnread(rowEl) {
+  function labelIndicatesUnread(rawLabel) {
+    if (!rawLabel) return false;
+    const lower = rawLabel.toLowerCase();
+    // Explicitly exclude action buttons on READ threads ("Mark as unread" / "Đánh dấu là chưa đọc").
+    if (lower.includes('đánh dấu là chưa đọc') || lower.includes('mark as unread')) {
+      return false;
+    }
+    return (
+      lower.includes('đánh dấu là đã đọc') ||
+      lower.includes('mark as read') ||
+      lower.includes('tin nhắn chưa đọc') ||
+      lower.includes('unread message') ||
+      lower.includes('chưa đọc') ||
+      lower.includes('unread')
+    );
+  }
+
+  function isRowUnread(rowEl, rowRect) {
     if (!rowEl) return false;
-    const labelSelector =
-      '[aria-label*="chưa đọc" i], [aria-label*="unread" i], [aria-label*="đánh dấu là đã đọc" i], [aria-label*="mark as read" i]';
-    if (rowEl.matches(labelSelector) || rowEl.querySelector(labelSelector)) {
+    if (labelIndicatesUnread(rowEl.getAttribute('aria-label'))) {
       return true;
     }
-    return hasUnreadBlueDot(rowEl);
+    const labeled = rowEl.querySelectorAll('[aria-label]');
+    const maxCheck = Math.min(labeled.length, 40);
+    for (let i = 0; i < maxCheck; i += 1) {
+      if (labelIndicatesUnread(labeled[i].getAttribute('aria-label'))) {
+        return true;
+      }
+    }
+    return hasUnreadBlueDot(rowEl, rowRect);
   }
+
+  const THREAD_LINK_SELECTOR =
+    'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href^="/e2ee/t/"], a[href^="/t/"]';
 
   function countUnreadMessengerThreads() {
     if (!isChatPath(window.location.pathname)) return 0;
 
-    const mainEl = document.querySelector('div[role="main"]');
+    // Priority 1: Authoritative numeric badge on Messenger's left Chats nav rail (includes off-screen threads)
+    const navBadge = readNavRailChatsBadge();
+    if (navBadge !== null) {
+      return navBadge;
+    }
+
+    // Priority 2: Fallback DOM scan scoped to the cached left thread-list container
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
     const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
-    const links = document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]');
+    const isSplit = mainLeft >= 180;
+
+    let links = null;
+    if (cachedThreadListRoot && cachedThreadListRoot.isConnected) {
+      links = cachedThreadListRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+      if (links.length === 0) {
+        cachedThreadListRoot = null;
+      }
+    }
+    if (!links || links.length === 0) {
+      const navRoot =
+        (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
+        document.querySelector('div[role="navigation"]');
+      if (navRoot) {
+        links = navRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+      if (!links || links.length === 0) {
+        links = document.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+    }
+
     const seenThreads = new Set();
     let unreadCount = 0;
 
     for (const link of links) {
+      if (seenThreads.size >= 40) break;
       let threadKey = '';
       try {
         threadKey = new URL(link.getAttribute('href') || '', window.location.href).pathname;
@@ -785,11 +1414,21 @@
       if (!threadKey || seenThreads.has(threadKey)) continue;
 
       const rect = link.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0 || rect.left >= mainLeft) continue;
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (isSplit && rect.left >= mainLeft) continue;
       seenThreads.add(threadKey);
 
+      if (!cachedThreadListRoot) {
+        const container = link.closest('[role="navigation"]') || link.closest('[role="grid"]');
+        if (container && container !== mainEl) {
+          cachedThreadListRoot = container;
+          attachThreadListObserver(container);
+        }
+      }
+
       const rowEl = link.closest('[role="row"]') || link;
-      if (isRowUnread(rowEl)) {
+      const rowRect = rowEl.getBoundingClientRect();
+      if (isRowUnread(rowEl, rowRect)) {
         unreadCount += 1;
       }
     }
@@ -801,66 +1440,160 @@
     const count = countUnreadMessengerThreads();
     if (count === lastSentUnreadCount) return;
     lastSentUnreadCount = count;
-    if (window.ipc && typeof window.ipc.postMessage === 'function') {
-      window.ipc.postMessage(JSON.stringify({ token: IPC_TOKEN, action: 'unread_count', count }));
-    }
+    sendIpc({ action: 'unread_count', count });
   }
 
-  function syncAll() {
-    if (!enforceSpaRoute()) return;
-    hideBannerAndReclaimLayout();
-    syncFooter();
+  function scheduleUnreadSync(delayMs) {
+    if (deferredUnreadTimer) return;
+    deferredUnreadTimer = setTimeout(() => {
+      deferredUnreadTimer = null;
+      syncUnreadCountIfQuiet();
+    }, delayMs);
+  }
+
+  function syncUnreadCountIfQuiet() {
+    const elapsed = performance.now() - lastUserActivityTs;
+    if (lastUserActivityTs > 0 && elapsed < USER_QUIET_WINDOW_MS) {
+      const waitMs = Math.ceil(USER_QUIET_WINDOW_MS - elapsed) + 40;
+      scheduleUnreadSync(waitMs);
+      return;
+    }
     syncUnreadCount();
   }
 
-  let syncPending = false;
-  function scheduleSync() {
-    if (syncPending) return;
-    syncPending = true;
-    requestAnimationFrame(() => {
-      syncPending = false;
-      syncAll();
-    });
+  function syncAll(forceLayout) {
+    if (!enforceSpaRoute()) return;
+    if (!forceLayout && isLayoutHealthy()) {
+      return;
+    }
+    hideBannerAndReclaimLayout(Boolean(forceLayout));
+    syncFooter();
   }
 
-  // SPA navigation guard (history.pushState / history.replaceState)
+  let rafPending = false;
+  let debounceTimer = null;
+
+  function scheduleSync(immediate, customDelayMs) {
+    if (immediate) {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        syncAll(true);
+      });
+      return;
+    }
+
+    if (debounceTimer) return;
+    const delay = typeof customDelayMs === 'number' ? customDelayMs : 350;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        syncAll(false);
+      });
+    }, delay);
+  }
+
+  function isNoiseMutation(mutations) {
+    for (const m of mutations) {
+      const target = m.target instanceof Element ? m.target : null;
+      if (!target) return false;
+      // Structural changes outside message composer / virtualized message grid must trigger sync.
+      const insideNoise =
+        target.closest('[contenteditable="true"], [role="textbox"], [role="grid"]') !== null;
+      if (!insideNoise) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // SPA navigation guard (history.pushState / history.replaceState) with try/catch safety.
+  // Switching chat -> chat stays on a healthy layout and skips the 16-level BFS completely.
   const origPushState = window.history.pushState;
   const origReplaceState = window.history.replaceState;
+  let lastKnownPathname = window.location.pathname;
+
+  function onSpaRouteUpdated(prevPathname) {
+    const nextPathname = window.location.pathname;
+    lastKnownPathname = nextPathname;
+    const stayedInChat = isChatPath(prevPathname) && isChatPath(nextPathname);
+    if (stayedInChat) {
+      scheduleSync(false);
+      scheduleCardFlatten(60, [220, 550]);
+      scheduleInfoPanelSync(160, [340, 650]);
+      scheduleUnreadSync(600);
+    } else {
+      cachedInfoPanelEl = null;
+      cachedThreadListRoot = null;
+      scheduleSync(true);
+      scheduleCardFlatten(140, [420, 900]);
+      scheduleInfoPanelSync(200, [450, 900]);
+      scheduleUnreadSync(600);
+    }
+  }
 
   window.history.pushState = function pushStateWrapper(state, title, url) {
+    const prevPathname = window.location.pathname;
     if (url !== undefined && url !== null) {
-      const nextUrl = new URL(String(url), window.location.href).toString();
-      if (!isAllowedInPageUrl(nextUrl)) {
-        return;
-      }
-      if (isChatPath(new URL(nextUrl).pathname)) {
-        lastAllowedChatUrl = nextUrl;
+      try {
+        const parsed = new URL(String(url), window.location.href);
+        const nextUrl = parsed.toString();
+        if (!isAllowedInPageUrl(nextUrl)) {
+          return;
+        }
+        if (isChatPath(parsed.pathname)) {
+          lastAllowedChatUrl = nextUrl;
+        }
+      } catch {
+        return origPushState.apply(this, arguments);
       }
     }
     const result = origPushState.apply(this, arguments);
-    scheduleSync();
+    onSpaRouteUpdated(prevPathname);
     return result;
   };
 
   window.history.replaceState = function replaceStateWrapper(state, title, url) {
+    const prevPathname = window.location.pathname;
     if (url !== undefined && url !== null) {
-      const nextUrl = new URL(String(url), window.location.href).toString();
-      if (!isAllowedInPageUrl(nextUrl)) {
-        return;
-      }
-      if (isChatPath(new URL(nextUrl).pathname)) {
-        lastAllowedChatUrl = nextUrl;
+      try {
+        const parsed = new URL(String(url), window.location.href);
+        const nextUrl = parsed.toString();
+        if (!isAllowedInPageUrl(nextUrl)) {
+          return;
+        }
+        if (isChatPath(parsed.pathname)) {
+          lastAllowedChatUrl = nextUrl;
+        }
+      } catch {
+        return origReplaceState.apply(this, arguments);
       }
     }
     const result = origReplaceState.apply(this, arguments);
-    scheduleSync();
+    onSpaRouteUpdated(prevPathname);
     return result;
   };
 
-  // Capture-phase click guard for non-chat Facebook links and explicit external links
+  // Capture-phase click guard for non-chat Facebook links, explicit external links,
+  // and lightweight header-button clicks (catches Messenger's native `(i)` toggle).
   document.addEventListener(
     'click',
     (event) => {
+      if (event.target instanceof Element) {
+        const clickedBtn = event.target.closest('[role="button"], button');
+        if (clickedBtn && clickedBtn.id !== 'chathub-close-info-btn' && event.clientY <= 96) {
+          scheduleInfoPanelSync(140, [340, 700]);
+        }
+      }
+
       const target = event.target instanceof Element ? event.target.closest('a[href]') : null;
       if (!target) return;
       const href = target.getAttribute('href');
@@ -890,49 +1623,83 @@
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
-        if (window.ipc && typeof window.ipc.postMessage === 'function') {
-          window.ipc.postMessage(
-            JSON.stringify({ token: IPC_TOKEN, action: 'open_external', url: parsed.toString() })
-          );
-        }
+        sendIpc({ action: 'open_external', url: parsed.toString() });
       }
     },
     true
   );
 
-  setInterval(syncUnreadCount, 2000);
+  // Adaptive unread polling (4s visible, 8s hidden) gated by the 700ms user-activity quiet window.
+  function scheduleUnreadPoll() {
+    const delay = document.hidden ? 8000 : 4000;
+    setTimeout(() => {
+      syncUnreadCountIfQuiet();
+      scheduleUnreadPoll();
+    }, delay);
+  }
+  scheduleUnreadPoll();
 
-  window.addEventListener('popstate', scheduleSync);
-  window.addEventListener('resize', scheduleSync, { passive: true });
-  window.addEventListener('load', syncAll);
+  window.addEventListener('popstate', () => {
+    onSpaRouteUpdated(lastKnownPathname);
+  });
+  window.addEventListener(
+    'resize',
+    () => {
+      scheduleSync(false, 120);
+      scheduleCardFlatten(180);
+      scheduleInfoPanelSync(160);
+    },
+    { passive: true }
+  );
+  window.addEventListener('load', () => {
+    syncAll(true);
+    scheduleCardFlatten(180, [500, 1200]);
+    scheduleInfoPanelSync(180, [450, 900]);
+    scheduleUnreadSync(400);
+    updateOnlineStatusUi();
+  });
+  window.addEventListener('online', updateOnlineStatusUi);
+  window.addEventListener('offline', updateOnlineStatusUi);
 
-  if (window.matchMedia) {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', scheduleSync);
-    }
+  syncLockStyle();
+
+  function attachBodyObserver() {
+    if (!document.body) return;
+    const bodyObserver = new MutationObserver((mutations) => {
+      if (isNoiseMutation(mutations)) return;
+      scheduleSync(false);
+    });
+    bodyObserver.observe(document.body, { childList: true, subtree: true });
   }
 
-  injectLockStyle();
-
   if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', () => {
-      syncAll();
-      if (document.body) {
-        const bodyObserver = new MutationObserver(scheduleSync);
-        bodyObserver.observe(document.body, { childList: true, subtree: true });
-      }
-    }, { once: true });
+    window.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        syncAll(true);
+        scheduleCardFlatten(200, [600, 1400]);
+        scheduleInfoPanelSync(200, [500, 1000]);
+        scheduleUnreadSync(500);
+        updateOnlineStatusUi();
+        attachBodyObserver();
+      },
+      { once: true }
+    );
   } else {
-    syncAll();
-    if (document.body) {
-      const bodyObserver = new MutationObserver(scheduleSync);
-      bodyObserver.observe(document.body, { childList: true, subtree: true });
-    }
+    syncAll(true);
+    scheduleCardFlatten(200, [600, 1400]);
+    scheduleInfoPanelSync(200, [500, 1000]);
+    scheduleUnreadSync(500);
+    updateOnlineStatusUi();
+    attachBodyObserver();
   }
 
   if (document.documentElement) {
-    const docObserver = new MutationObserver(scheduleSync);
+    const docObserver = new MutationObserver(() => {
+      if (!isLayoutHealthy()) {
+        scheduleSync(false);
+      }
+    });
     docObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class'],

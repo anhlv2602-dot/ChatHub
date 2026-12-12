@@ -1,11 +1,11 @@
 [package]
-name = "messenger-mac-rs"
-version = "1.0.0"
+name = "chathub-mac-rs"
+version = "1.1.0"
 edition = "2021"
-description = "Lightweight native macOS WebView wrapper for Facebook Messenger in Rust"
+description = "Lightweight native macOS WKWebView wrapper combining Facebook Messenger and Zalo in Rust"
 
 [[bin]]
-name = "Messenger"
+name = "ChatHub"
 path = "src/main.rs"
 
 [dependencies]
@@ -18,9 +18,37 @@ open = "5.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 png = "0.18"
+dirs = "7.0"
+block2 = "0.6"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSError",
+    "NSProcessInfo",
+    "NSSet",
+    "NSString",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSToolbar", "NSWindow"] }
+objc2-web-kit = { version = "0.3", features = [
+    "block2",
+    "objc2-app-kit",
+    "WKDownload",
+    "WKDownloadDelegate",
+    "WKFrameInfo",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataRecord",
+    "WKWebsiteDataStore",
+] }
 
 [profile.release]
 opt-level = "z"

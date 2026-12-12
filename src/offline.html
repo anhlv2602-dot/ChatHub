@@ -3,27 +3,57 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Không thể kết nối Messenger</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Không thể kết nối __SERVICE_NAME__</title>
   <style>
     :root {
-      --bg: #f5f5f7;
-      --card: #ffffff;
-      --text: #1d1d1f;
-      --muted: #6e6e73;
-      --border: rgba(0, 0, 0, 0.08);
-      --accent: #0084ff;
-      --accent-hover: #0070e0;
+      --bg-light: #f5f5f7;
+      --bg-dark: #161618;
+      --card-light: #ffffff;
+      --card-dark: #222226;
+      --text-light: #1d1d1f;
+      --text-dark: #f5f5f7;
+      --muted-light: #6e6e73;
+      --muted-dark: #a1a1a6;
+      --border-light: rgba(0, 0, 0, 0.08);
+      --border-dark: rgba(255, 255, 255, 0.10);
+      --accent-light: #0068ff;
+      --accent-dark: #0a84ff;
+      --accent-hover-light: #0054d1;
+      --accent-hover-dark: #2d96ff;
+
+      --bg: var(--bg-light);
+      --card: var(--card-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-hover: var(--accent-hover-light);
+
+      color-scheme: light dark;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #161618;
-        --card: #222226;
-        --text: #f5f5f7;
-        --muted: #a1a1a6;
-        --border: rgba(255, 255, 255, 0.1);
-        --accent: #0a84ff;
-        --accent-hover: #2d96ff;
+        --bg: var(--bg-dark);
+        --card: var(--card-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-hover: var(--accent-hover-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --card: light-dark(var(--card-light), var(--card-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
       }
     }
 
@@ -60,7 +90,7 @@
       background: linear-gradient(135deg, #0084ff, #a033ff, #ff5280);
       display: grid;
       place-items: center;
-      color: #fff;
+      color: #ffffff;
       font-size: 26px;
       font-weight: 700;
     }
@@ -79,15 +109,17 @@
     }
 
     button {
+      min-inline-size: 112px;
+      min-block-size: 40px;
       border: none;
       border-radius: 10px;
       padding: 10px 22px;
       font-size: 14px;
       font-weight: 600;
-      color: #fff;
+      color: #ffffff;
       background: var(--accent);
       cursor: pointer;
-      transition: background 0.15s ease, transform 0.1s ease;
+      transition: background-color 0.15s ease, transform 0.1s ease;
     }
 
     button:hover {
@@ -97,24 +129,58 @@
     button:active {
       transform: scale(0.98);
     }
+
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+    }
   </style>
 </head>
 <body>
   <main class="card">
     <div class="icon" aria-hidden="true">!</div>
-    <h1>Không thể tải Messenger</h1>
-    <p>Không có kết nối Internet hoặc không thể truy cập facebook.com/messages. Hãy kiểm tra lại mạng của bạn rồi thử lại.</p>
+    <h1>Không thể tải __SERVICE_NAME__</h1>
+    <p>Không có kết nối Internet hoặc không thể truy cập __SERVICE_HOST__. Hãy kiểm tra lại mạng của bạn rồi thử lại.</p>
     <button id="retry-btn" type="button">Thử lại</button>
   </main>
 
   <script>
-    document.getElementById('retry-btn').addEventListener('click', () => {
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {
-        window.ipc.postMessage(JSON.stringify({ token: '__IPC_TOKEN__', action: 'retry' }));
-      } else {
-        window.location.href = 'https://www.facebook.com/messages/';
-      }
-    });
+    (() => {
+      'use strict';
+      const nativeStringify = JSON.stringify;
+      const nativePostMessage = (() => {
+        try {
+          if (
+            window.webkit &&
+            window.webkit.messageHandlers &&
+            window.webkit.messageHandlers.ipc &&
+            typeof window.webkit.messageHandlers.ipc.postMessage === 'function'
+          ) {
+            return window.webkit.messageHandlers.ipc.postMessage.bind(
+              window.webkit.messageHandlers.ipc
+            );
+          }
+          if (window.ipc && typeof window.ipc.postMessage === 'function') {
+            return window.ipc.postMessage.bind(window.ipc);
+          }
+        } catch {}
+        return null;
+      })();
+
+      document.getElementById('retry-btn').addEventListener('click', () => {
+        if (nativePostMessage) {
+          nativePostMessage(
+            nativeStringify({
+              token: '__IPC_TOKEN__',
+              action: 'retry',
+              service: '__SERVICE_ID__',
+            })
+          );
+        } else {
+          window.location.href = '__SERVICE_HOME_URL__';
+        }
+      });
+    })();
   </script>
 </body>
 </html>

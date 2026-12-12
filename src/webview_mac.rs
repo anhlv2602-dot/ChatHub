@@ -1,0 +1,595 @@
+use std::path::PathBuf;
+
+use crate::url_guard::sanitize_download_path;
+
+pub fn default_downloads_dir() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(|| {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    })
+}
+
+pub fn resolve_safe_download_destination(raw_name: &str) -> PathBuf {
+    let dir = default_downloads_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    sanitize_download_path(&dir, raw_name)
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::ptr::NonNull;
+    use std::rc::Rc;
+
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, ProtocolObject};
+    use objc2::{define_class, msg_send, DeclaredClass, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSToolbar, NSWindowToolbarStyle};
+    use objc2_foundation::{
+        MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSError, NSObjectProtocol,
+        NSProcessInfo, NSString, NSURL, NSURLRequest, NSURLResponse,
+    };
+    use objc2_web_kit::{
+        WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction,
+        WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+        WKNavigationResponsePolicy, WKWebView, WKWebsiteDataRecord, WKWebsiteDataStore,
+    };
+    use wry::WebViewExtMacOS;
+
+    use super::resolve_safe_download_destination;
+    use crate::service::ServiceId;
+    use crate::url_guard::is_allowed_subframe_url;
+
+    pub type NavFailureCallback = Box<dyn Fn(ServiceId, bool, isize, String) + 'static>;
+    pub type DownloadCompleteCallback = Box<dyn Fn(ServiceId, Option<String>, bool) + 'static>;
+
+    fn is_ignorable_navigation_error(domain: &str, code: isize) -> bool {
+        // NSURLErrorCancelled (-999)
+        if domain == "NSURLErrorDomain" && code == -999 {
+            return true;
+        }
+        // WebKitErrorFrameLoadInterruptedByPolicyChange (102) or PlugInWillHandleLoad (204)
+        if domain == "WebKitErrorDomain" && (code == 102 || code == 204) {
+            return true;
+        }
+        false
+    }
+
+    pub struct ChatHubDownloadDelegateIvars {
+        service: ServiceId,
+        on_complete: DownloadCompleteCallback,
+        filenames: RefCell<HashMap<usize, String>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = ChatHubDownloadDelegateIvars]
+        pub struct ChatHubDownloadDelegate;
+
+        unsafe impl NSObjectProtocol for ChatHubDownloadDelegate {}
+
+        unsafe impl WKDownloadDelegate for ChatHubDownloadDelegate {
+            #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+            unsafe fn download_decide_destination(
+                &self,
+                download: &WKDownload,
+                _response: &NSURLResponse,
+                suggested_filename: &NSString,
+                completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
+            ) {
+                let dest = resolve_safe_download_destination(&suggested_filename.to_string());
+                let file_label = dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download")
+                    .to_string();
+                let key = (download as *const WKDownload) as usize;
+                self.ivars().filenames.borrow_mut().insert(key, file_label);
+
+                let path_str = NSString::from_str(&dest.display().to_string());
+                let ns_url = NSURL::fileURLWithPath_isDirectory(&path_str, false);
+                completion_handler.call((Retained::as_ptr(&ns_url) as *mut NSURL,));
+            }
+
+            #[unsafe(method(downloadDidFinish:))]
+            unsafe fn download_did_finish(&self, download: &WKDownload) {
+                let key = (download as *const WKDownload) as usize;
+                let file_label = self.ivars().filenames.borrow_mut().remove(&key);
+                (self.ivars().on_complete)(self.ivars().service, file_label, true);
+            }
+
+            #[unsafe(method(download:didFailWithError:resumeData:))]
+            unsafe fn download_did_fail(
+                &self,
+                download: &WKDownload,
+                _error: &NSError,
+                _resume_data: Option<&NSData>,
+            ) {
+                let key = (download as *const WKDownload) as usize;
+                let file_label = self.ivars().filenames.borrow_mut().remove(&key);
+                (self.ivars().on_complete)(self.ivars().service, file_label, false);
+            }
+        }
+    );
+
+    impl ChatHubDownloadDelegate {
+        fn new(
+            service: ServiceId,
+            on_complete: DownloadCompleteCallback,
+            mtm: MainThreadMarker,
+        ) -> Retained<Self> {
+            let this = mtm
+                .alloc::<ChatHubDownloadDelegate>()
+                .set_ivars(ChatHubDownloadDelegateIvars {
+                    service,
+                    on_complete,
+                    filenames: RefCell::new(HashMap::new()),
+                });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub struct ChatHubNavigationDelegateIvars {
+        service: ServiceId,
+        inner: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
+        on_failure: NavFailureCallback,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = ChatHubNavigationDelegateIvars]
+        pub struct ChatHubNavigationDelegate;
+
+        unsafe impl NSObjectProtocol for ChatHubNavigationDelegate {}
+
+        unsafe impl WKNavigationDelegate for ChatHubNavigationDelegate {
+            #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+            unsafe fn decide_policy_for_navigation_action(
+                &self,
+                web_view: &WKWebView,
+                navigation_action: &WKNavigationAction,
+                decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+            ) {
+                unsafe {
+                    let is_subframe = navigation_action
+                        .targetFrame()
+                        .is_some_and(|frame| !frame.isMainFrame());
+                    if is_subframe {
+                        let should_download = navigation_action
+                            .respondsToSelector(objc2::sel!(shouldPerformDownload))
+                            && navigation_action.shouldPerformDownload();
+                        if !should_download {
+                            if let Some(url) = navigation_action
+                                .request()
+                                .URL()
+                                .and_then(|u| u.absoluteString())
+                            {
+                                if is_allowed_subframe_url(self.ivars().service, &url.to_string()) {
+                                    decision_handler.call((WKNavigationActionPolicy::Allow,));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    self.ivars()
+                        .inner
+                        .webView_decidePolicyForNavigationAction_decisionHandler(
+                            web_view,
+                            navigation_action,
+                            decision_handler,
+                        );
+                }
+            }
+
+            #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+            unsafe fn decide_policy_for_navigation_response(
+                &self,
+                web_view: &WKWebView,
+                navigation_response: &WKNavigationResponse,
+                decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+            ) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webView_decidePolicyForNavigationResponse_decisionHandler(
+                            web_view,
+                            navigation_response,
+                            decision_handler,
+                        );
+                }
+            }
+
+            #[unsafe(method(webView:didCommitNavigation:))]
+            unsafe fn did_commit_navigation(
+                &self,
+                web_view: &WKWebView,
+                navigation: Option<&WKNavigation>,
+            ) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webView_didCommitNavigation(web_view, navigation);
+                }
+            }
+
+            #[unsafe(method(webView:didFinishNavigation:))]
+            unsafe fn did_finish_navigation(
+                &self,
+                web_view: &WKWebView,
+                navigation: Option<&WKNavigation>,
+            ) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webView_didFinishNavigation(web_view, navigation);
+                }
+            }
+
+            #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+            unsafe fn navigation_action_did_become_download(
+                &self,
+                web_view: &WKWebView,
+                navigation_action: &WKNavigationAction,
+                download: &WKDownload,
+            ) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webView_navigationAction_didBecomeDownload(
+                            web_view,
+                            navigation_action,
+                            download,
+                        );
+                }
+            }
+
+            #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+            unsafe fn navigation_response_did_become_download(
+                &self,
+                web_view: &WKWebView,
+                navigation_response: &WKNavigationResponse,
+                download: &WKDownload,
+            ) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webView_navigationResponse_didBecomeDownload(
+                            web_view,
+                            navigation_response,
+                            download,
+                        );
+                }
+            }
+
+            #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+            unsafe fn web_content_process_did_terminate(&self, web_view: &WKWebView) {
+                unsafe {
+                    self.ivars()
+                        .inner
+                        .webViewWebContentProcessDidTerminate(web_view);
+                }
+            }
+
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            unsafe fn did_fail_provisional_navigation(
+                &self,
+                _web_view: &WKWebView,
+                _navigation: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                let domain = error.domain().to_string();
+                let code = error.code();
+                if is_ignorable_navigation_error(&domain, code) {
+                    return;
+                }
+                let description = error.localizedDescription().to_string();
+                (self.ivars().on_failure)(self.ivars().service, true, code, description);
+            }
+
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            unsafe fn did_fail_navigation(
+                &self,
+                _web_view: &WKWebView,
+                _navigation: Option<&WKNavigation>,
+                error: &NSError,
+            ) {
+                let domain = error.domain().to_string();
+                let code = error.code();
+                if is_ignorable_navigation_error(&domain, code) {
+                    return;
+                }
+                let description = error.localizedDescription().to_string();
+                (self.ivars().on_failure)(self.ivars().service, false, code, description);
+            }
+        }
+    );
+
+    impl ChatHubNavigationDelegate {
+        fn new(
+            service: ServiceId,
+            inner: Retained<ProtocolObject<dyn WKNavigationDelegate>>,
+            on_failure: NavFailureCallback,
+            mtm: MainThreadMarker,
+        ) -> Retained<Self> {
+            let this = mtm
+                .alloc::<ChatHubNavigationDelegate>()
+                .set_ivars(ChatHubNavigationDelegateIvars {
+                    service,
+                    inner,
+                    on_failure,
+                });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Strongly retains weak Objective-C delegates for the entire app lifetime.
+    pub struct ServiceWebViewHandles {
+        _nav_delegate: Option<Retained<ChatHubNavigationDelegate>>,
+        download_delegate: Retained<ChatHubDownloadDelegate>,
+    }
+
+    pub fn install_mac_delegates(
+        webview: &wry::WebView,
+        service: ServiceId,
+        on_failure: NavFailureCallback,
+        on_download_complete: DownloadCompleteCallback,
+    ) -> Option<ServiceWebViewHandles> {
+        let mtm = MainThreadMarker::new()?;
+        let wk = webview.webview();
+
+        let nav_delegate = unsafe {
+            let original = wk.navigationDelegate();
+            if let Some(inner) = original {
+                let proxy = ChatHubNavigationDelegate::new(service, inner, on_failure, mtm);
+                let proto = ProtocolObject::from_ref(&*proxy);
+                wk.setNavigationDelegate(Some(proto));
+                Some(proxy)
+            } else {
+                None
+            }
+        };
+
+        let download_delegate = ChatHubDownloadDelegate::new(service, on_download_complete, mtm);
+
+        Some(ServiceWebViewHandles {
+            _nav_delegate: nav_delegate,
+            download_delegate,
+        })
+    }
+
+    /// Starts an authenticated in-session WKDownload without navigating the main chat webview away.
+    pub fn start_download_url(
+        webview: &wry::WebView,
+        handles: Option<&ServiceWebViewHandles>,
+        url: &str,
+    ) -> bool {
+        let Some(handles) = handles else {
+            return false;
+        };
+        let wk = webview.webview();
+        let url_str = NSString::from_str(url);
+        let Some(ns_url) = NSURL::URLWithString(&url_str) else {
+            return false;
+        };
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let delegate_ref = handles.download_delegate.clone();
+
+        let completion = RcBlock::new(move |download_ptr: NonNull<WKDownload>| {
+            unsafe {
+                let download = download_ptr.as_ref();
+                let proto = ProtocolObject::from_ref(&*delegate_ref);
+                download.setDelegate(Some(proto));
+            }
+        });
+
+        unsafe {
+            wk.startDownloadUsingRequest_completionHandler(&request, &completion);
+        }
+        true
+    }
+
+    /// Stops active page scripts/sockets, navigates to `about:blank`, clears the service's
+    /// website data store, and invokes `on_done` only after WebKit completes deletion.
+    pub fn clear_service_data_and_then<F>(
+        webview: &wry::WebView,
+        service: ServiceId,
+        on_done: F,
+    ) where
+        F: FnOnce() + 'static,
+    {
+        let Some(mtm) = MainThreadMarker::new() else {
+            let _ = webview.clear_all_browsing_data();
+            on_done();
+            return;
+        };
+
+        let wk = webview.webview();
+        unsafe {
+            wk.stopLoading();
+        }
+        let _ = webview.load_url("about:blank");
+
+        let on_done_cell = Rc::new(RefCell::new(Some(on_done)));
+
+        unsafe {
+            let config = wk.configuration();
+            let store = config.websiteDataStore();
+            let default_store = WKWebsiteDataStore::defaultDataStore(mtm);
+            let all_types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+
+            // On macOS 14+, each service has an isolated WKWebsiteDataStore via dataStoreForIdentifier.
+            // If running on macOS 13 fallback (same pointer as defaultDataStore), only remove records
+            // belonging to this service's domains so logging out one service never kicks out the other.
+            let is_shared_default =
+                Retained::as_ptr(&store) == Retained::as_ptr(&default_store);
+
+            if !is_shared_default {
+                let date = NSDate::dateWithTimeIntervalSince1970(0.0);
+                let cb_cell = on_done_cell.clone();
+                let handler = RcBlock::new(move || {
+                    if let Some(cb) = cb_cell.borrow_mut().take() {
+                        cb();
+                    }
+                });
+                store.removeDataOfTypes_modifiedSince_completionHandler(
+                    &all_types, &date, &handler,
+                );
+            } else {
+                let store_clone = store.clone();
+                let types_clone = all_types.clone();
+                let cb_cell = on_done_cell.clone();
+
+                let fetch_handler =
+                    RcBlock::new(move |records_ptr: NonNull<NSArray<WKWebsiteDataRecord>>| {
+                        let records = records_ptr.as_ref();
+                        let mut matching: Vec<Retained<WKWebsiteDataRecord>> = Vec::new();
+                        let count = records.count();
+                        for idx in 0..count {
+                            let rec = records.objectAtIndex(idx);
+                            let name = rec.displayName().to_string();
+                            if service.matches_data_record_domain(&name) {
+                                matching.push(rec);
+                            }
+                        }
+
+                        if matching.is_empty() {
+                            if let Some(cb) = cb_cell.borrow_mut().take() {
+                                cb();
+                            }
+                            return;
+                        }
+
+                        let filtered = NSArray::from_retained_slice(&matching);
+                        let inner_cb = cb_cell.clone();
+                        let remove_handler = RcBlock::new(move || {
+                            if let Some(cb) = inner_cb.borrow_mut().take() {
+                                cb();
+                            }
+                        });
+                        store_clone.removeDataOfTypes_forDataRecords_completionHandler(
+                            &types_clone,
+                            &filtered,
+                            &remove_handler,
+                        );
+                    });
+
+                store.fetchDataRecordsOfTypes_completionHandler(&all_types, &fetch_handler);
+            }
+        }
+    }
+
+    pub fn is_nsapp_hidden() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        NSApplication::sharedApplication(mtm).isHidden()
+    }
+
+    pub fn unhide_nsapp() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            if app.isHidden() {
+                app.unhide(None);
+            }
+        }
+    }
+
+    /// Prevents macOS App Nap from throttling background Messenger/Zalo WebSockets and
+    /// heartbeats while still allowing normal Mac system sleep when idle/lid-closed.
+    pub struct AppNapGuard {
+        token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    }
+
+    impl Drop for AppNapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                NSProcessInfo::processInfo().endActivity(&self.token);
+            }
+        }
+    }
+
+    pub fn prevent_app_nap() -> Option<AppNapGuard> {
+        let reason = NSString::from_str("Keep Messenger and Zalo real-time chat connections active");
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &reason,
+        );
+        Some(AppNapGuard { token })
+    }
+
+    /// Configures a native macOS Unified Compact toolbar so the 3 traffic lights sit
+    /// optically centered inside our 40px unified top bar without fragile frame hacks.
+    pub fn configure_unified_titlebar(webview: &wry::WebView) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let ns_window = webview.ns_window();
+        let identifier = NSString::from_str("chathub.unified.toolbar");
+        let toolbar = NSToolbar::initWithIdentifier(mtm.alloc::<NSToolbar>(), &identifier);
+        ns_window.setToolbar(Some(&toolbar));
+        ns_window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod fallback {
+    use crate::service::ServiceId;
+
+    pub type NavFailureCallback = Box<dyn Fn(ServiceId, bool, isize, String) + 'static>;
+    pub type DownloadCompleteCallback = Box<dyn Fn(ServiceId, Option<String>, bool) + 'static>;
+
+    pub struct ServiceWebViewHandles;
+
+    pub fn install_mac_delegates(
+        _webview: &wry::WebView,
+        _service: ServiceId,
+        _on_failure: NavFailureCallback,
+        _on_download_complete: DownloadCompleteCallback,
+    ) -> Option<ServiceWebViewHandles> {
+        None
+    }
+
+    pub fn start_download_url(
+        _webview: &wry::WebView,
+        _handles: Option<&ServiceWebViewHandles>,
+        _url: &str,
+    ) -> bool {
+        false
+    }
+
+    pub fn clear_service_data_and_then<F>(
+        webview: &wry::WebView,
+        _service: ServiceId,
+        on_done: F,
+    ) where
+        F: FnOnce() + 'static,
+    {
+        let _ = webview.clear_all_browsing_data();
+        on_done();
+    }
+
+    pub fn is_nsapp_hidden() -> bool {
+        false
+    }
+
+    pub fn unhide_nsapp() {}
+
+    pub struct AppNapGuard;
+
+    pub fn prevent_app_nap() -> Option<AppNapGuard> {
+        None
+    }
+
+    pub fn configure_unified_titlebar(_webview: &wry::WebView) {}
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::*;
+#[cfg(not(target_os = "macos"))]
+pub use fallback::*;

@@ -1,23 +1,46 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::monitor::MonitorHandle;
 use tao::window::Window;
 
-pub const DEFAULT_WIDTH: u32 = 1120;
+use crate::service::ServiceId;
+
+pub const DEFAULT_WIDTH: u32 = 1180;
 pub const DEFAULT_HEIGHT: u32 = 760;
-pub const MIN_WIDTH: u32 = 420;
+pub const MIN_WIDTH: u32 = 520;
 pub const MIN_HEIGHT: u32 = 520;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for WindowBounds {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowState {
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    #[serde(default)]
+    pub active_service: ServiceId,
 }
 
 impl Default for WindowState {
@@ -28,11 +51,34 @@ impl Default for WindowState {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             maximized: false,
+            active_service: ServiceId::Messenger,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn normal_bounds(&self) -> WindowBounds {
+        WindowBounds {
+            x: self.x,
+            y: self.y,
+            width: self.width.max(MIN_WIDTH),
+            height: self.height.max(MIN_HEIGHT),
         }
     }
 }
 
 fn state_file_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("chathub-mac-rs")
+            .join("window-state.json"),
+    )
+}
+
+fn legacy_state_file_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)
@@ -66,52 +112,140 @@ fn is_position_visible(state: &WindowState, monitors: &[MonitorHandle]) -> bool 
     })
 }
 
-pub fn load_window_state(monitors: &[MonitorHandle]) -> WindowState {
-    let Some(path) = state_file_path() else {
-        return WindowState::default();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return WindowState::default();
-    };
-    let Ok(mut parsed) = serde_json::from_str::<WindowState>(&raw) else {
-        return WindowState::default();
-    };
-
+pub fn load_window_state_from_path(path: &Path) -> Option<WindowState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut parsed = serde_json::from_str::<WindowState>(&raw).ok()?;
     parsed.width = parsed.width.max(MIN_WIDTH);
     parsed.height = parsed.height.max(MIN_HEIGHT);
-
-    if !is_position_visible(&parsed, monitors) {
-        parsed.x = None;
-        parsed.y = None;
-    }
-
-    parsed
+    Some(parsed)
 }
 
-pub fn save_window_state(window: &Window) {
+pub fn load_window_state(monitors: &[MonitorHandle]) -> WindowState {
+    let parsed = state_file_path()
+        .and_then(|p| load_window_state_from_path(&p))
+        .or_else(|| legacy_state_file_path().and_then(|p| load_window_state_from_path(&p)));
+
+    let Some(mut state) = parsed else {
+        return WindowState::default();
+    };
+
+    if !is_position_visible(&state, monitors) {
+        state.x = None;
+        state.y = None;
+    }
+
+    state
+}
+
+pub fn capture_normal_bounds(window: &Window, current: &mut WindowBounds) {
+    if !window.is_visible() || window.is_minimized() || window.is_maximized() {
+        return;
+    }
+
+    let scale = window.scale_factor();
+    let size: LogicalSize<u32> = window.inner_size().to_logical(scale);
+    if size.width < MIN_WIDTH || size.height < MIN_HEIGHT {
+        return;
+    }
+
+    current.width = size.width.max(MIN_WIDTH);
+    current.height = size.height.max(MIN_HEIGHT);
+    if let Ok(pos) = window.outer_position() {
+        let logical: LogicalPosition<i32> = pos.to_logical(scale);
+        current.x = Some(logical.x);
+        current.y = Some(logical.y);
+    }
+}
+
+pub fn save_window_state_to_path(path: &Path, state: &WindowState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)?;
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+pub fn save_window_state(
+    window: &Window,
+    normal_bounds: &mut WindowBounds,
+    active_service: ServiceId,
+) {
     let Some(path) = state_file_path() else {
         return;
     };
 
-    let scale = window.scale_factor();
-    let size: LogicalSize<u32> = window.inner_size().to_logical(scale);
-    let pos: LogicalPosition<i32> = window
-        .outer_position()
-        .map(|p| p.to_logical(scale))
-        .unwrap_or(LogicalPosition::new(0, 0));
+    capture_normal_bounds(window, normal_bounds);
 
     let state = WindowState {
-        x: Some(pos.x),
-        y: Some(pos.y),
-        width: size.width.max(MIN_WIDTH),
-        height: size.height.max(MIN_HEIGHT),
+        x: normal_bounds.x,
+        y: normal_bounds.y,
+        width: normal_bounds.width.max(MIN_WIDTH),
+        height: normal_bounds.height.max(MIN_HEIGHT),
         maximized: window.is_maximized(),
+        active_service,
     };
 
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let _ = save_window_state_to_path(&path, &state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_and_reload_clamps_minimums() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("chathub-winstate-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let path = tmp_dir.join("window-state.json");
+
+        let state = WindowState {
+            x: Some(120),
+            y: Some(80),
+            width: 200,
+            height: 150,
+            maximized: true,
+            active_service: ServiceId::Zalo,
+        };
+        save_window_state_to_path(&path, &state).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let loaded = load_window_state_from_path(&path).unwrap();
+        assert_eq!(loaded.x, Some(120));
+        assert_eq!(loaded.y, Some(80));
+        assert_eq!(loaded.width, MIN_WIDTH);
+        assert_eq!(loaded.height, MIN_HEIGHT);
+        assert!(loaded.maximized);
+        assert_eq!(loaded.active_service, ServiceId::Zalo);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(path, json);
+
+    #[test]
+    fn corrupt_json_returns_none_and_defaults_safely() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("chathub-winstate-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("window-state.json");
+        fs::write(&path, "{not valid json").unwrap();
+
+        assert_eq!(load_window_state_from_path(&path), None);
+
+        // Legacy JSON without `active_service` field must deserialize to Messenger
+        fs::write(
+            &path,
+            r#"{"x":10,"y":20,"width":1000,"height":700,"maximized":false}"#,
+        )
+        .unwrap();
+        let legacy = load_window_state_from_path(&path).unwrap();
+        assert_eq!(legacy.active_service, ServiceId::Messenger);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

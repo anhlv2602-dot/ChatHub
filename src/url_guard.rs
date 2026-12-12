@@ -1,29 +1,50 @@
+use std::path::{Path, PathBuf};
+
 use url::Url;
 
-pub const MESSENGER_URL: &str = "https://www.facebook.com/messages/";
+use crate::service::ServiceId;
+pub use crate::service::MESSENGER_URL;
 
 const ALLOWED_PREFIXES: &[&str] = &[
     "/messages",
     "/t",
     "/e2ee",
+    "/messenger",
     "/messenger_media",
+    "/messenger_e2ee",
     "/groupcall",
     "/videocall",
     "/call",
     "/login",
     "/login.php",
+    "/login_alerts",
     "/checkpoint",
     "/two_step_verification",
     "/two_factor",
     "/recover",
     "/auth",
-    "/privacy/consent",
+    "/auth_platform",
+    "/x",
+    "/oidc",
+    "/device",
+    "/interstitial",
+    "/security",
+    "/nt",
+    "/zero",
+    "/account",
+    "/common",
+    "/r.php",
+    "/privacy",
     "/cookie",
     "/consent",
 ];
 
 const CHAT_PREFIXES: &[&str] = &["/messages", "/t", "/e2ee"];
 const CALL_PREFIXES: &[&str] = &["/groupcall", "/videocall", "/call"];
+
+fn is_http_scheme(parsed: &Url) -> bool {
+    parsed.scheme() == "http" || parsed.scheme() == "https"
+}
 
 fn path_matches_any(path: &str, prefixes: &[&str]) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -38,6 +59,15 @@ pub fn is_redirect_shim_host(host: &str) -> bool {
     lower == "l.facebook.com" || lower == "lm.facebook.com"
 }
 
+pub fn is_meta_auth_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "auth.meta.com"
+        || lower.ends_with(".auth.meta.com")
+        || lower == "accountscenter.meta.com"
+        || lower == "accountscenter.facebook.com"
+        || lower == "accountscenter.instagram.com"
+}
+
 pub fn is_trusted_meta_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     if is_redirect_shim_host(&lower) {
@@ -47,6 +77,7 @@ pub fn is_trusted_meta_host(host: &str) -> bool {
         || lower.ends_with(".facebook.com")
         || lower == "messenger.com"
         || lower.ends_with(".messenger.com")
+        || is_meta_auth_host(&lower)
 }
 
 pub fn is_meta_infra_host(host: &str) -> bool {
@@ -63,16 +94,52 @@ pub fn is_meta_infra_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     is_meta_infra_host(host)
 }
 
+pub fn is_meta_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "lookaside.fbsbx.com"
+        || lower_host == "cdn.fbsbx.com"
+        || lower_host.ends_with(".cdn.fbsbx.com")
+    {
+        return true;
+    }
+    if lower_host == "fbcdn.net" || lower_host.ends_with(".fbcdn.net") {
+        let lower_path = parsed.path().to_ascii_lowercase();
+        if lower_path.contains("/rsrc.php") {
+            return false;
+        }
+        if parsed.query_pairs().any(|(k, v)| k == "dl" && v == "1") {
+            return true;
+        }
+        return lower_path.contains("/v/") && !lower_host.starts_with("static.");
+    }
+    false
+}
+
 pub fn is_chat_page_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -90,13 +157,16 @@ pub fn is_allowed_in_app_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     if !is_trusted_meta_host(host) {
         return false;
     }
-    if host.eq_ignore_ascii_case("accountscenter.facebook.com") {
+    if is_meta_auth_host(host) {
         return true;
     }
     path_matches_any(parsed.path(), ALLOWED_PREFIXES)
@@ -106,6 +176,9 @@ pub fn is_facebook_home_redirect(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -120,6 +193,9 @@ pub fn is_blocked_facebook_nav_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -133,6 +209,9 @@ pub fn is_call_popup_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -173,6 +252,256 @@ pub fn safe_external_url(raw: &str) -> Option<String> {
     }
 }
 
+// --- Zalo URL guards ---
+
+pub fn is_trusted_zalo_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "zalo.me"
+        || lower.ends_with(".zalo.me")
+        || lower == "zaloapp.com"
+        || lower.ends_with(".zaloapp.com")
+        || lower == "zalo.cloud"
+        || lower.ends_with(".zalo.cloud")
+}
+
+pub fn is_zalo_infra_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "zadn.vn"
+        || lower.ends_with(".zadn.vn")
+        || lower == "zdn.vn"
+        || lower.ends_with(".zdn.vn")
+}
+
+pub fn is_zalo_infra_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_zalo_infra_host(host)
+}
+
+pub fn is_allowed_zalo_in_app_url(raw: &str) -> bool {
+    if raw == "about:blank"
+        || raw == "about:srcdoc"
+        || raw.starts_with("blob:")
+        || raw.starts_with("data:")
+    {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_trusted_zalo_host(host) || is_zalo_infra_host(host)
+}
+
+pub fn is_zalo_call_popup_url(raw: &str) -> bool {
+    if raw == "about:blank" {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !is_trusted_zalo_host(host) {
+        return false;
+    }
+    let lower_host = host.to_ascii_lowercase();
+    let lower_path = parsed.path().to_ascii_lowercase();
+    lower_host.starts_with("call.")
+        || lower_path.contains("/call")
+        || lower_path.contains("/groupcall")
+        || lower_path.contains("/videocall")
+}
+
+pub fn is_zalo_download_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if is_zalo_infra_host(&lower_host) || lower_host.ends_with(".zalo.cloud") {
+        let lower_path = parsed.path().to_ascii_lowercase();
+        if lower_host.starts_with("stc-")
+            || lower_host.starts_with("static")
+            || lower_path.ends_with(".js")
+            || lower_path.ends_with(".css")
+        {
+            return false;
+        }
+        let has_dl_subdomain = lower_host.contains("dl.")
+            || lower_host.contains("-dl.")
+            || lower_host.contains("-zpc.")
+            || lower_host.contains("-zpg")
+            || lower_host.contains("-zvc.")
+            || lower_host.contains("file")
+            || lower_host.contains("f-zalo");
+        let has_dl_hint = lower_path.contains("download")
+            || lower_path.contains("attachment")
+            || lower_path.contains("/file/")
+            || parsed
+                .query_pairs()
+                .any(|(k, _)| k.eq_ignore_ascii_case("dl") || k.eq_ignore_ascii_case("download"));
+        return has_dl_subdomain || has_dl_hint;
+    }
+    false
+}
+
+pub fn safe_external_url_for(service: ServiceId, raw: &str) -> Option<String> {
+    match service {
+        ServiceId::Messenger => safe_external_url(raw),
+        ServiceId::Zalo => {
+            if is_zalo_infra_url(raw) || is_zalo_download_url(raw) {
+                return None;
+            }
+            let parsed = Url::parse(raw).ok()?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return None;
+            }
+            let host = parsed.host_str()?;
+            if host.eq_ignore_ascii_case("id.zalo.me")
+                || host.eq_ignore_ascii_case("chat.zalo.me")
+                || host.eq_ignore_ascii_case("auth.zalo.me")
+            {
+                return None;
+            }
+            Some(parsed.to_string())
+        }
+    }
+}
+
+pub fn is_allowed_in_app_url_for(service: ServiceId, raw: &str) -> bool {
+    match service {
+        ServiceId::Messenger => is_allowed_in_app_url(raw) || is_meta_infra_url(raw),
+        ServiceId::Zalo => is_allowed_zalo_in_app_url(raw),
+    }
+}
+
+/// Allows `<iframe>` subframes (such as Google reCAPTCHA Enterprise, Meta/Zalo auth,
+/// media, and security-challenge embeds) over safe schemes without weakening top-level
+/// navigation blocking (Feed, Reels, Watch, Marketplace, Groups, Gaming).
+pub fn is_allowed_subframe_url(service: ServiceId, raw: &str) -> bool {
+    if raw == "about:blank"
+        || raw == "about:srcdoc"
+        || raw.starts_with("blob:")
+        || raw.starts_with("data:")
+    {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    if service == ServiceId::Messenger && is_blocked_facebook_nav_url(raw) {
+        return false;
+    }
+    true
+}
+
+pub fn is_service_download_url(service: ServiceId, raw: &str) -> bool {
+    match service {
+        ServiceId::Messenger => is_meta_download_url(raw),
+        ServiceId::Zalo => is_zalo_download_url(raw),
+    }
+}
+
+pub fn is_allowed_download_url(service: ServiceId, raw: &str) -> bool {
+    if raw.starts_with("blob:") || raw.starts_with("data:") {
+        return true;
+    }
+    match service {
+        ServiceId::Messenger => is_allowed_in_app_url(raw) || is_meta_infra_url(raw),
+        ServiceId::Zalo => is_allowed_zalo_in_app_url(raw),
+    }
+}
+
+pub fn is_service_trusted_origin(service: ServiceId, raw_uri: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_uri) else {
+        return false;
+    };
+    if !is_http_scheme(&parsed) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match service {
+        ServiceId::Messenger => is_trusted_meta_host(host),
+        ServiceId::Zalo => is_trusted_zalo_host(host),
+    }
+}
+
+pub fn is_trusted_page_url(service: ServiceId, raw: &str) -> bool {
+    is_service_trusted_origin(service, raw)
+}
+
+/// Sanitizes an untrusted `suggestedFilename` from WKWebView and anchors it safely
+/// inside `downloads_dir` with `(1)`, `(2)` collision avoidance.
+pub fn sanitize_download_path(downloads_dir: &Path, raw_suggested_name: &str) -> PathBuf {
+    let last_segment = raw_suggested_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    let cleaned: String = last_segment
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+
+    let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut candidate = downloads_dir.join(&safe_name);
+    if !candidate.starts_with(downloads_dir) {
+        candidate = downloads_dir.join("download");
+    }
+
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let (stem, ext) = match safe_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (safe_name.clone(), String::new()),
+    };
+
+    let mut counter: u32 = 1;
+    loop {
+        let numbered = downloads_dir.join(format!("{stem} ({counter}){ext}"));
+        if !numbered.exists() || counter >= 10_000 {
+            return numbered;
+        }
+        counter += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,13 +519,43 @@ mod tests {
             "https://www.facebook.com/login/",
             "https://www.facebook.com/login.php?next=https%3A%2F%2Fwww.facebook.com%2Fmessages%2F",
             "https://www.facebook.com/two_step_verification/",
+            "https://www.facebook.com/auth_platform/afad/",
             "https://www.facebook.com/checkpoint/",
+            "https://www.facebook.com/login_alerts/",
+            "https://www.facebook.com/x/oauth/status",
+            "https://www.facebook.com/messenger_e2ee/pin/",
             "https://www.facebook.com/groupcall/123",
             "https://accountscenter.facebook.com/",
+            "https://auth.meta.com/login/",
+            "https://accountscenter.meta.com/profiles/",
         ];
         for url in allowed {
             assert!(is_allowed_in_app_url(url), "expected allowed: {url}");
         }
+        assert!(is_allowed_subframe_url(
+            ServiceId::Messenger,
+            "https://www.facebook.com/common/referer_frame.php"
+        ));
+        assert!(is_allowed_subframe_url(
+            ServiceId::Messenger,
+            "https://www.google.com/recaptcha/enterprise/anchor?k=abc"
+        ));
+        assert!(is_allowed_subframe_url(
+            ServiceId::Messenger,
+            "https://www.recaptcha.net/recaptcha/enterprise/bframe?k=abc"
+        ));
+        assert!(is_allowed_subframe_url(
+            ServiceId::Zalo,
+            "https://www.google.com/recaptcha/api2/anchor?k=abc"
+        ));
+        assert!(!is_allowed_subframe_url(
+            ServiceId::Messenger,
+            "https://www.facebook.com/watch"
+        ));
+        assert!(!is_allowed_subframe_url(
+            ServiceId::Messenger,
+            "file:///etc/passwd"
+        ));
     }
 
     #[test]
@@ -219,17 +578,88 @@ mod tests {
     }
 
     #[test]
-    fn handles_meta_infra_domains() {
+    fn handles_meta_infra_and_download_domains() {
         let infra = [
             "https://www.fbsbx.com/desktop_login_iframe",
             "https://lookaside.fbsbx.com/file/123",
+            "https://cdn.fbsbx.com/v/t59.2708-21/report.pdf",
             "https://static.xx.fbcdn.net/rsrc.php/abc",
             "https://connect.facebook.net/en_US/sdk.js",
         ];
         for url in infra {
             assert!(is_meta_infra_url(url), "expected infra url: {url}");
-            assert_eq!(safe_external_url(url), None, "must never open infra externally: {url}");
+            assert_eq!(
+                safe_external_url(url),
+                None,
+                "must never open infra externally: {url}"
+            );
         }
+
+        // Login iframe on www.fbsbx.com must NOT trigger download
+        assert!(!is_meta_download_url(
+            "https://www.fbsbx.com/desktop_login_iframe"
+        ));
+        assert!(!is_meta_download_url(
+            "https://static.xx.fbcdn.net/rsrc.php/abc"
+        ));
+        // Real attachment hosts DO trigger internal authenticated download
+        assert!(is_meta_download_url("https://lookaside.fbsbx.com/file/123"));
+        assert!(is_meta_download_url(
+            "https://cdn.fbsbx.com/v/t59.2708-21/report.pdf"
+        ));
+        assert!(is_meta_download_url(
+            "https://scontent.fsgn5-2.fna.fbcdn.net/v/t1.15752-9/photo.jpg?dl=1"
+        ));
+        assert!(is_allowed_download_url(
+            ServiceId::Messenger,
+            "blob:https://www.facebook.com/e2ee-file-uuid"
+        ));
+    }
+
+    #[test]
+    fn handles_zalo_urls_and_external_links() {
+        assert!(is_allowed_zalo_in_app_url("https://chat.zalo.me/"));
+        assert!(is_allowed_zalo_in_app_url("https://id.zalo.me/account/login"));
+        assert!(is_allowed_zalo_in_app_url("https://s120-ava-talk.zadn.vn/a.jpg"));
+        assert!(is_allowed_zalo_in_app_url("blob:https://chat.zalo.me/abc"));
+        assert!(!is_allowed_zalo_in_app_url("https://example.com/docs"));
+
+        assert!(is_zalo_download_url(
+            "https://f-dl.zdn.vn/123456/baocao.pdf"
+        ));
+        assert!(is_zalo_download_url(
+            "https://files.zadn.vn/file/report.xlsx"
+        ));
+        assert!(is_zalo_download_url(
+            "https://b-f10-zpc.zdn.vn/123456/hopdong.pdf"
+        ));
+        assert!(is_zalo_download_url(
+            "https://f48-zpg-r.zdn.vn/123456/photo.jpg"
+        ));
+        assert!(is_zalo_download_url(
+            "https://v1-zvc.zdn.vn/123456/clip.mp4"
+        ));
+        assert!(!is_zalo_download_url(
+            "https://stc-chat.zdn.vn/assets/app.js"
+        ));
+        assert!(!is_zalo_download_url("https://chat.zalo.me/"));
+
+        assert_eq!(
+            safe_external_url_for(ServiceId::Zalo, "https://example.com/docs"),
+            Some("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            safe_external_url_for(ServiceId::Zalo, "https://id.zalo.me/account"),
+            None
+        );
+        assert_eq!(
+            safe_external_url_for(ServiceId::Zalo, "https://f-dl.zdn.vn/file/a.pdf"),
+            None
+        );
+        assert_eq!(
+            safe_external_url_for(ServiceId::Zalo, "javascript:alert(1)"),
+            None
+        );
     }
 
     #[test]
@@ -250,6 +680,9 @@ mod tests {
         assert!(is_call_popup_url("https://www.facebook.com/groupcall/123"));
         assert!(is_call_popup_url("https://www.facebook.com/videocall/abc"));
         assert!(!is_call_popup_url("https://www.facebook.com/watch"));
+
+        assert!(is_zalo_call_popup_url("https://call.zalo.me/room/123"));
+        assert!(!is_zalo_call_popup_url("https://example.com/call"));
     }
 
     #[test]
@@ -261,12 +694,60 @@ mod tests {
             Some("https://example.com/docs".to_string())
         );
 
-        let blocked_wrapped = "https://lm.facebook.com/l.php?u=https%3A%2F%2Fwww.facebook.com%2Fwatch";
+        let blocked_wrapped =
+            "https://lm.facebook.com/l.php?u=https%3A%2F%2Fwww.facebook.com%2Fwatch";
         assert_eq!(safe_external_url(blocked_wrapped), None);
 
         let infra_wrapped = "https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.fbsbx.com%2Ffoo";
         assert_eq!(safe_external_url(infra_wrapped), None);
 
         assert_eq!(safe_external_url("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn rejects_non_http_schemes_in_guards_and_origins() {
+        assert!(!is_allowed_in_app_url("file://www.facebook.com/messages/x"));
+        assert!(!is_allowed_in_app_url("smb://www.facebook.com/messages/x"));
+        assert!(!is_meta_infra_url("file://www.fbsbx.com/x"));
+        assert!(!is_call_popup_url("file://www.facebook.com/groupcall/123"));
+        assert!(!is_zalo_call_popup_url("file://call.zalo.me/room/1"));
+        assert!(!is_service_trusted_origin(
+            ServiceId::Messenger,
+            "file://www.facebook.com/messages/"
+        ));
+        assert!(!is_service_trusted_origin(
+            ServiceId::Zalo,
+            "smb://chat.zalo.me/"
+        ));
+        assert!(!is_allowed_download_url(
+            ServiceId::Messenger,
+            "file://www.facebook.com/messages/secret"
+        ));
+    }
+
+    #[test]
+    fn sanitizes_download_paths_and_avoids_collisions() {
+        let tmp = std::env::temp_dir().join(format!("chathub-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let p1 = sanitize_download_path(&tmp, "../../etc/passwd");
+        assert_eq!(p1, tmp.join("passwd"));
+        assert!(p1.starts_with(&tmp));
+
+        let p2 = sanitize_download_path(&tmp, "/absolute/path/report.2026.pdf");
+        assert_eq!(p2, tmp.join("report.2026.pdf"));
+        std::fs::write(&p2, b"test").unwrap();
+
+        let p3 = sanitize_download_path(&tmp, "report.2026.pdf");
+        assert_eq!(p3, tmp.join("report.2026 (1).pdf"));
+
+        let p4 = sanitize_download_path(&tmp, "..");
+        assert_eq!(p4, tmp.join("download"));
+
+        let p5 = sanitize_download_path(&tmp, "evil\\..\\secret.txt\0");
+        assert_eq!(p5, tmp.join("secret.txt"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

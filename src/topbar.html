@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>ChatHub</title>
+  <style>
+    :root {
+      --bar-bg-light: #f6f6f7;
+      --bar-bg-dark: #1d1e21;
+      --bar-border-light: rgba(0, 0, 0, 0.08);
+      --bar-border-dark: rgba(255, 255, 255, 0.09);
+
+      --track-bg-light: rgba(0, 0, 0, 0.055);
+      --track-bg-dark: rgba(255, 255, 255, 0.07);
+
+      --pill-bg-light: #ffffff;
+      --pill-bg-dark: #32343a;
+      --pill-shadow-light: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+      --pill-shadow-dark: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.10);
+
+      --text-primary-light: #1c1e21;
+      --text-primary-dark: #f2f3f5;
+      --text-secondary-light: #5f6368;
+      --text-secondary-dark: #9ea3ab;
+      --text-muted-light: #8a8f98;
+      --text-muted-dark: #747a84;
+
+      --btn-hover-light: rgba(0, 0, 0, 0.06);
+      --btn-hover-dark: rgba(255, 255, 255, 0.08);
+
+      --danger-light: #c92a2a;
+      --danger-dark: #ff6b6b;
+      --danger-bg-light: rgba(201, 42, 42, 0.10);
+      --danger-bg-dark: rgba(255, 107, 107, 0.15);
+
+      --focus-ring-light: #0068ff;
+      --focus-ring-dark: #4da3ff;
+
+      --bar-bg: var(--bar-bg-light);
+      --bar-border: var(--bar-border-light);
+      --track-bg: var(--track-bg-light);
+      --pill-bg: var(--pill-bg-light);
+      --pill-shadow: var(--pill-shadow-light);
+      --text-primary: var(--text-primary-light);
+      --text-secondary: var(--text-secondary-light);
+      --text-muted: var(--text-muted-light);
+      --btn-hover: var(--btn-hover-light);
+      --danger: var(--danger-light);
+      --danger-bg: var(--danger-bg-light);
+      --focus-ring: var(--focus-ring-light);
+
+      color-scheme: light dark;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bar-bg: var(--bar-bg-dark);
+        --bar-border: var(--bar-border-dark);
+        --track-bg: var(--track-bg-dark);
+        --pill-bg: var(--pill-bg-dark);
+        --pill-shadow: var(--pill-shadow-dark);
+        --text-primary: var(--text-primary-dark);
+        --text-secondary: var(--text-secondary-dark);
+        --text-muted: var(--text-muted-dark);
+        --btn-hover: var(--btn-hover-dark);
+        --danger: var(--danger-dark);
+        --danger-bg: var(--danger-bg-dark);
+        --focus-ring: var(--focus-ring-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bar-bg: light-dark(var(--bar-bg-light), var(--bar-bg-dark));
+        --bar-border: light-dark(var(--bar-border-light), var(--bar-border-dark));
+        --track-bg: light-dark(var(--track-bg-light), var(--track-bg-dark));
+        --pill-bg: light-dark(var(--pill-bg-light), var(--pill-bg-dark));
+        --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+        --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --btn-hover: light-dark(var(--btn-hover-light), var(--btn-hover-dark));
+        --danger: light-dark(var(--danger-light), var(--danger-dark));
+        --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+        --focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bar-bg);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .topbar {
+      width: 100%;
+      height: 100%;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding: 0 12px;
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--bar-border);
+    }
+
+    .drag-region {
+      height: 100%;
+      min-width: 76px;
+      display: flex;
+      align-items: center;
+      cursor: default;
+    }
+
+    .switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      height: 28px;
+      padding: 2px;
+      border-radius: 9px;
+      background: var(--track-bg);
+    }
+
+    .seg-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-inline-size: 96px;
+      min-block-size: 24px;
+      height: 24px;
+      padding: 0 12px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      transition: background-color 0.1s ease, color 0.1s ease, box-shadow 0.1s ease;
+    }
+
+    .seg-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .seg-btn[aria-pressed="true"] {
+      background: var(--pill-bg);
+      color: var(--text-primary);
+      box-shadow: var(--pill-shadow);
+    }
+
+    .seg-btn:active,
+    .tool-btn:active {
+      transform: scale(0.97);
+    }
+
+    .seg-btn:focus-visible,
+    .tool-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .brand-icon {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      display: block;
+    }
+
+    .seg-btn[aria-pressed="false"] .brand-icon {
+      opacity: 0.72;
+    }
+
+    .seg-btn:hover .brand-icon,
+    .seg-btn[aria-pressed="true"] .brand-icon {
+      opacity: 1;
+    }
+
+    .keycap {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+      letter-spacing: 0.01em;
+    }
+
+    .seg-btn[aria-pressed="true"] .keycap,
+    .seg-btn.has-badge .keycap {
+      display: none;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 8px;
+      background: #e03131;
+      color: #ffffff;
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .badge[hidden] {
+      display: none;
+    }
+
+    .offline-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: #e89b1c;
+      flex-shrink: 0;
+    }
+
+    .offline-dot[hidden] {
+      display: none;
+    }
+
+    .actions {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+
+    .tool-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: 28px;
+      min-block-size: 28px;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+    }
+
+    .tool-btn:hover {
+      background: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .tool-btn.danger:hover {
+      background: var(--danger-bg);
+      color: var(--danger);
+    }
+
+    .tool-btn svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="drag-region" data-drag="true" aria-hidden="true"></div>
+
+    <nav class="switcher" aria-label="Ứng dụng chat">
+      <button
+        id="btn-messenger"
+        class="seg-btn"
+        type="button"
+        data-service="messenger"
+        aria-pressed="true"
+        aria-label="Messenger (⌘1)"
+        title="Messenger (⌘1)"
+      >
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="#0084ff" d="M12 2C6.36 2 2 6.13 2 11.68c0 2.9 1.19 5.49 3.13 7.26.16.15.26.36.27.58l.06 1.82c.02.58.62.96 1.15.72l2.03-.89c.18-.08.37-.09.56-.04.89.25 1.83.38 2.8.38 5.64 0 10-4.13 10-9.68S17.64 2 12 2Z"/>
+          <path fill="#ffffff" d="m6.02 14.58 2.94-4.67c.47-.74 1.47-.93 2.17-.4l2.34 1.76c.22.16.51.16.72 0l3.16-2.4c.43-.32.98.18.69.63l-2.94 4.67c-.47.74-1.47.93-2.17.4l-2.34-1.76a.6.6 0 0 0-.72 0l-3.16 2.4c-.43.32-.98-.18-.69-.63Z"/>
+        </svg>
+        <span>Messenger</span>
+        <span class="keycap" aria-hidden="true">⌘1</span>
+        <span id="badge-messenger" class="badge" hidden></span>
+        <span id="offline-messenger" class="offline-dot" hidden aria-hidden="true"></span>
+      </button>
+
+      <button
+        id="btn-zalo"
+        class="seg-btn"
+        type="button"
+        data-service="zalo"
+        aria-pressed="false"
+        aria-label="Zalo (⌘2)"
+        title="Zalo (⌘2)"
+      >
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="5.5" fill="#0068ff"/>
+          <path fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M7.5 8h9L7.5 16h9"/>
+        </svg>
+        <span>Zalo</span>
+        <span class="keycap" aria-hidden="true">⌘2</span>
+        <span id="badge-zalo" class="badge" hidden></span>
+        <span id="offline-zalo" class="offline-dot" hidden aria-hidden="true"></span>
+      </button>
+    </nav>
+
+    <div class="actions" data-drag="true">
+      <button
+        id="btn-info-panel"
+        class="tool-btn"
+        type="button"
+        aria-label="Ẩn / Hiện bảng thông tin đoạn chat (⌘I)"
+        title="Ẩn / Hiện bảng thông tin (⌘I)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+          <line x1="15" y1="4" x2="15" y2="20"/>
+        </svg>
+      </button>
+
+      <button
+        id="btn-reload"
+        class="tool-btn"
+        type="button"
+        aria-label="Tải lại tab hiện tại (⌘R)"
+        title="Tải lại (⌘R)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+          <polyline points="21 3 21 9 15 9"/>
+        </svg>
+      </button>
+
+      <button
+        id="btn-logout"
+        class="tool-btn danger"
+        type="button"
+        aria-label="Đăng xuất Messenger"
+        title="Đăng xuất Messenger"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+          <polyline points="16 17 21 12 16 7"/>
+          <line x1="21" y1="12" x2="9" y2="12"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const IPC_TOKEN = '__IPC_TOKEN__';
+      const nativeStringify = JSON.stringify;
+      const nativePostMessage = (() => {
+        try {
+          if (
+            window.webkit &&
+            window.webkit.messageHandlers &&
+            window.webkit.messageHandlers.ipc &&
+            typeof window.webkit.messageHandlers.ipc.postMessage === 'function'
+          ) {
+            return window.webkit.messageHandlers.ipc.postMessage.bind(
+              window.webkit.messageHandlers.ipc
+            );
+          }
+          if (window.ipc && typeof window.ipc.postMessage === 'function') {
+            return window.ipc.postMessage.bind(window.ipc);
+          }
+        } catch {}
+        return null;
+      })();
+
+      function sendIpc(payload) {
+        if (!nativePostMessage) return;
+        try {
+          nativePostMessage(nativeStringify({ token: IPC_TOKEN, ...payload }));
+        } catch {}
+      }
+
+      const topbar = document.getElementById('topbar');
+      const btnMessenger = document.getElementById('btn-messenger');
+      const btnZalo = document.getElementById('btn-zalo');
+      const badgeMessenger = document.getElementById('badge-messenger');
+      const badgeZalo = document.getElementById('badge-zalo');
+      const offlineMessenger = document.getElementById('offline-messenger');
+      const offlineZalo = document.getElementById('offline-zalo');
+      const btnInfoPanel = document.getElementById('btn-info-panel');
+      const btnReload = document.getElementById('btn-reload');
+      const btnLogout = document.getElementById('btn-logout');
+
+      let activeService = 'messenger';
+
+      function isInteractiveTarget(el) {
+        return el instanceof Element && el.closest('button, a, input') !== null;
+      }
+
+      // Native macOS titlebar drag & double-click zoom on empty chrome areas.
+      topbar.addEventListener('mousedown', (event) => {
+        if (event.button !== 0 || isInteractiveTarget(event.target)) return;
+        if (event.detail === 2) return;
+        sendIpc({ action: 'start_drag' });
+      });
+
+      topbar.addEventListener('dblclick', (event) => {
+        if (isInteractiveTarget(event.target)) return;
+        sendIpc({ action: 'toggle_maximize' });
+      });
+
+      function formatBadge(count) {
+        const n = Number(count) || 0;
+        if (n <= 0) return '';
+        return n > 99 ? '99+' : String(n);
+      }
+
+      function applyBadge(el, count) {
+        const text = formatBadge(count);
+        if (text) {
+          el.textContent = text;
+          el.hidden = false;
+        } else {
+          el.textContent = '';
+          el.hidden = true;
+        }
+      }
+
+      function applyActiveServiceUi(svc) {
+        activeService = svc;
+        const isMsg = activeService === 'messenger';
+        btnMessenger.setAttribute('aria-pressed', isMsg ? 'true' : 'false');
+        btnZalo.setAttribute('aria-pressed', isMsg ? 'false' : 'true');
+        const logoutLabel = isMsg ? 'Đăng xuất Messenger' : 'Đăng xuất Zalo';
+        btnLogout.setAttribute('aria-label', logoutLabel);
+        btnLogout.title = logoutLabel;
+      }
+
+      function requestSwitchService(svc) {
+        if (activeService !== svc) {
+          applyActiveServiceUi(svc);
+        }
+        sendIpc({ action: 'switch_service', service: svc });
+      }
+
+      function bindInstantTabButton(btn, svc) {
+        let lastPointerDownTs = 0;
+
+        btn.addEventListener('pointerdown', (event) => {
+          if (event.button !== 0) return;
+          lastPointerDownTs = performance.now();
+          requestSwitchService(svc);
+        });
+
+        btn.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            lastPointerDownTs = 0;
+            requestSwitchService(svc);
+          }
+        });
+
+        // Fallback for programmatic or assistive-technology clicks without pointerdown.
+        btn.addEventListener('click', (event) => {
+          if (event.detail !== 0 && performance.now() - lastPointerDownTs < 600) {
+            return;
+          }
+          requestSwitchService(svc);
+        });
+      }
+
+      bindInstantTabButton(btnMessenger, 'messenger');
+      bindInstantTabButton(btnZalo, 'zalo');
+
+      btnInfoPanel.addEventListener('click', () => {
+        sendIpc({ action: 'toggle_info_panel', service: activeService });
+      });
+
+      btnReload.addEventListener('click', () => {
+        sendIpc({ action: 'reload_active', service: activeService });
+      });
+
+      btnLogout.addEventListener('click', () => {
+        sendIpc({ action: 'logout', service: activeService });
+      });
+
+      window.__chathubUpdateState = (state) => {
+        if (!state || typeof state !== 'object') return;
+        if (state.active === 'messenger' || state.active === 'zalo') {
+          applyActiveServiceUi(state.active);
+        } else {
+          applyActiveServiceUi(activeService);
+        }
+
+        applyBadge(badgeMessenger, state.messengerUnread);
+        applyBadge(badgeZalo, state.zaloUnread);
+        btnMessenger.classList.toggle('has-badge', (Number(state.messengerUnread) || 0) > 0);
+        btnZalo.classList.toggle('has-badge', (Number(state.zaloUnread) || 0) > 0);
+
+        const msgName = state.messengerUnread > 0
+          ? `Messenger (${formatBadge(state.messengerUnread)} chưa đọc, ⌘1)`
+          : 'Messenger (⌘1)';
+        const zaloName = state.zaloUnread > 0
+          ? `Zalo (${formatBadge(state.zaloUnread)} chưa đọc, ⌘2)`
+          : 'Zalo (⌘2)';
+        btnMessenger.setAttribute('aria-label', msgName);
+        btnMessenger.title = msgName;
+        btnZalo.setAttribute('aria-label', zaloName);
+        btnZalo.title = zaloName;
+
+        offlineMessenger.hidden = !state.messengerOffline;
+        offlineZalo.hidden = !state.zaloOffline;
+      };
+    })();
+  </script>
+</body>
+</html>
