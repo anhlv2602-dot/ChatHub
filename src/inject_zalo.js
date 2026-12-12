@@ -162,6 +162,7 @@
   );
 
   let isTabActiveInApp = true;
+  let unifiedModeActive = false;
   let autoActivateTimestamps = [];
 
   const ZALO_MODAL_SELECTOR =
@@ -233,7 +234,7 @@
   }
 
   function tryAutoActivateZalo(allowFullFallback, extraContainers) {
-    if (!isTabActiveInApp) return false;
+    if (!isTabActiveInApp && !unifiedModeActive) return false;
     const btn = findZaloActivateButton(Boolean(allowFullFallback), extraContainers);
     if (!btn) return false;
 
@@ -262,36 +263,332 @@
     style.id = STYLE_ID;
     style.textContent = `
       html,
-      body {
-        overflow: hidden !important;
-        scrollbar-width: none !important;
-      }
-      .chat-item,
-      [id^="bb_msg_id_"] {
-        contain: style;
-      }
+      body,
       div,
       main,
       nav,
       aside,
       section,
       ul {
-        scrollbar-width: thin;
-        scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+        scrollbar-width: none !important;
       }
-      @media (prefers-color-scheme: dark) {
-        div,
-        main,
-        nav,
-        aside,
-        section,
-        ul {
-          scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
-        }
+      html,
+      body {
+        overflow: hidden !important;
+      }
+      html.chathub-hide-zalo-rail #main-tab,
+      html.chathub-hide-zalo-rail .chathub-zalo-left-rail {
+        display: none !important;
+        width: 0 !important;
+        min-width: 0 !important;
+        max-width: 0 !important;
+        overflow: hidden !important;
+      }
+      .chat-item,
+      [id^="bb_msg_id_"] {
+        contain: style;
       }
     `;
     target.appendChild(style);
   }
+
+  // Hide ONLY Zalo's 64px blue left icon strip (#main-tab) by default and align Zalo's chat
+  // list divider to Messenger's live measured split X coordinate so Cmd+1 <-> Cmd+2 has zero jump.
+  let targetSidebarX = 373;
+  let zaloRailHidden = true;
+  let cachedZaloRailEl = null;
+  let isDispatchingSyntheticResize = false;
+  const compensatedOffsets = new Map();
+
+  function isZaloRailEffectivelyHidden() {
+    return zaloRailHidden || unifiedModeActive;
+  }
+
+  function dispatchSyntheticResize() {
+    isDispatchingSyntheticResize = true;
+    try {
+      window.dispatchEvent(new Event('resize'));
+    } catch {}
+    isDispatchingSyntheticResize = false;
+  }
+
+  function applyRootRailClass() {
+    if (!document.documentElement) return;
+    document.documentElement.classList.toggle(
+      'chathub-hide-zalo-rail',
+      isZaloRailEffectivelyHidden()
+    );
+  }
+
+  function restoreCompensatedOffsets() {
+    for (const [el, saved] of compensatedOffsets.entries()) {
+      if (!el || !el.style) continue;
+      for (const [prop, prev] of saved) {
+        if (prev.value) {
+          el.style.setProperty(prop, prev.value, prev.priority);
+        } else {
+          el.style.removeProperty(prop);
+        }
+      }
+    }
+    compensatedOffsets.clear();
+  }
+
+  function recordAndSetStyle(el, prop, value) {
+    if (!el || !el.style) return;
+    let saved = compensatedOffsets.get(el);
+    if (!saved) {
+      saved = [];
+      compensatedOffsets.set(el, saved);
+    }
+    if (!saved.some(([p]) => p === prop)) {
+      saved.push([
+        prop,
+        {
+          value: el.style.getPropertyValue(prop),
+          priority: el.style.getPropertyPriority(prop),
+        },
+      ]);
+    }
+    el.style.setProperty(prop, value, 'important');
+  }
+
+  function elementContainsZaloChatList(el) {
+    if (!el) return false;
+    return Boolean(
+      el.querySelector(
+        '#contact-search-input, #conversationListId, input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+      )
+    );
+  }
+
+  function findZaloLeftRail() {
+    if (cachedZaloRailEl && cachedZaloRailEl.isConnected) {
+      return cachedZaloRailEl;
+    }
+
+    // Primary: Zalo's exact 64px blue icon strip is #main-tab (child inside nav#sidebarNav).
+    // NEVER match nav#sidebarNav itself because it also wraps the 344px white chat list.
+    const mainTab = document.getElementById('main-tab');
+    if (mainTab && !elementContainsZaloChatList(mainTab)) {
+      const r = mainTab.getBoundingClientRect();
+      if (r.width === 0 || (r.width >= 44 && r.width <= 96)) {
+        mainTab.classList.add('chathub-zalo-left-rail');
+        cachedZaloRailEl = mainTab;
+        return mainTab;
+      }
+    }
+
+    const tabAnchor = document.querySelector(
+      '[data-id="div_Main_TabMsg"], [data-translate-title="STR_TAB_MESSAGE"]'
+    );
+    if (!tabAnchor) return null;
+
+    const vh = window.innerHeight;
+    let cur = tabAnchor.parentElement;
+    let best = null;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 8) {
+      if (elementContainsZaloChatList(cur)) {
+        break;
+      }
+      const rect = cur.getBoundingClientRect();
+      if (rect.left <= 6 && rect.width >= 44 && rect.width <= 96 && rect.height >= vh - 32) {
+        best = cur;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+
+    if (best) {
+      best.classList.add('chathub-zalo-left-rail');
+      cachedZaloRailEl = best;
+    }
+    return best;
+  }
+
+  function findZaloChatListPane(railEl) {
+    const searchInput = document.querySelector(
+      '#contact-search-input, input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    if (searchInput) {
+      let cur = searchInput.parentElement;
+      let best = null;
+      let depth = 0;
+      const vh = window.innerHeight;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 10) {
+        if (railEl && cur.contains(railEl)) break;
+        const r = cur.getBoundingClientRect();
+        if (r.height >= vh - 40 && r.width >= 200 && r.width <= 560) {
+          best = cur;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      if (best) return best;
+    }
+    if (railEl && railEl.nextElementSibling instanceof Element) {
+      const nr = railEl.nextElementSibling.getBoundingClientRect();
+      if (nr.height >= window.innerHeight - 40 && nr.width >= 200 && nr.width <= 560) {
+        return railEl.nextElementSibling;
+      }
+    }
+    return null;
+  }
+
+  function syncZaloLeftRailLayout() {
+    applyRootRailClass();
+    const railEl = findZaloLeftRail();
+    const chatListPane = findZaloChatListPane(railEl);
+    if (!railEl || !chatListPane) return false;
+
+    if (!isZaloRailEffectivelyHidden()) {
+      restoreCompensatedOffsets();
+      dispatchSyntheticResize();
+      return true;
+    }
+
+    // Safety self-verification: ensure the chat list search box is still visible after hiding the rail.
+    const searchBox = document.querySelector(
+      '#contact-search-input, input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    if (searchBox && searchBox.getBoundingClientRect().width < 50) {
+      railEl.classList.remove('chathub-zalo-left-rail');
+      cachedZaloRailEl = null;
+      if (document.documentElement) {
+        document.documentElement.classList.remove('chathub-hide-zalo-rail');
+      }
+      return false;
+    }
+
+    // Align Zalo's left chat list divider to Messenger's exact live split X coordinate.
+    if (window.innerWidth >= targetSidebarX + 360) {
+      const vh = window.innerHeight;
+      const columnChain = [];
+      let cur = chatListPane;
+      let depth = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 8) {
+        const r = cur.getBoundingClientRect();
+        if (r.height >= vh - 40 && r.width >= 200 && r.width <= 560 && r.left <= 96) {
+          columnChain.push(cur);
+        } else if (columnChain.length > 0 && r.width > 560) {
+          break;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+
+      // Check whether the divider line is drawn as a right border on any column node.
+      let hasRightBorder = false;
+      for (let i = 0; i < columnChain.length; i += 1) {
+        const bw = parseFloat(window.getComputedStyle(columnChain[i]).borderRightWidth) || 0;
+        if (bw >= 0.5) {
+          hasRightBorder = true;
+          break;
+        }
+      }
+      const targetW = hasRightBorder ? targetSidebarX + 1 : targetSidebarX;
+
+      if (columnChain.length > 0) {
+        const outermost = columnChain[columnChain.length - 1];
+        recordAndSetStyle(outermost, 'box-sizing', 'border-box');
+        recordAndSetStyle(outermost, 'width', `${targetW}px`);
+        recordAndSetStyle(outermost, 'min-width', `${targetW}px`);
+        recordAndSetStyle(outermost, 'max-width', `${targetW}px`);
+        recordAndSetStyle(outermost, 'flex-basis', `${targetW}px`);
+        recordAndSetStyle(outermost, 'flex-grow', '0');
+        recordAndSetStyle(outermost, 'flex-shrink', '0');
+
+        for (let i = 0; i < columnChain.length - 1; i += 1) {
+          const inner = columnChain[i];
+          recordAndSetStyle(inner, 'box-sizing', 'border-box');
+          recordAndSetStyle(inner, 'width', '100%');
+          recordAndSetStyle(inner, 'min-width', '100%');
+          recordAndSetStyle(inner, 'max-width', '100%');
+        }
+      }
+    }
+
+    const paneRect = chatListPane.getBoundingClientRect();
+    if (paneRect.left >= 44 && paneRect.left <= 92) {
+      let cur = chatListPane;
+      let depth = 0;
+      const vw = window.innerWidth;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 6) {
+        const cs = window.getComputedStyle(cur);
+        const ml = parseFloat(cs.marginLeft) || 0;
+        const pl = parseFloat(cs.paddingLeft) || 0;
+        const leftPx = parseFloat(cs.left) || 0;
+        if (ml >= 44 && ml <= 92) {
+          recordAndSetStyle(cur, 'margin-left', '0px');
+        }
+        if (pl >= 44 && pl <= 92) {
+          recordAndSetStyle(cur, 'padding-left', '0px');
+        }
+        if (
+          (cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'relative') &&
+          leftPx >= 44 &&
+          leftPx <= 92
+        ) {
+          recordAndSetStyle(cur, 'left', '0px');
+          const r = cur.getBoundingClientRect();
+          if (r.width >= vw - 100 && r.width <= vw - 40) {
+            recordAndSetStyle(cur, 'width', '100%');
+            recordAndSetStyle(cur, 'max-width', '100%');
+          }
+        }
+        if (cs.display === 'grid' && cs.gridTemplateColumns) {
+          const cols = cs.gridTemplateColumns.trim().split(/\s+/);
+          const firstCol = parseFloat(cols[0]) || 0;
+          if (cols.length >= 2 && firstCol >= 44 && firstCol <= 92) {
+            recordAndSetStyle(
+              cur,
+              'grid-template-columns',
+              `0px ${cols.slice(1).join(' ')}`
+            );
+          }
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    }
+
+    dispatchSyntheticResize();
+    return true;
+  }
+
+  let railSyncTimer = null;
+  function scheduleZaloRailSync(delayMs, followUpDelays) {
+    if (railSyncTimer) {
+      clearTimeout(railSyncTimer);
+    }
+    const remaining = Array.isArray(followUpDelays) ? followUpDelays.slice() : [];
+    railSyncTimer = setTimeout(() => {
+      railSyncTimer = null;
+      const synced = syncZaloLeftRailLayout();
+      if (!synced && remaining.length > 0) {
+        const nextDelay = remaining.shift();
+        scheduleZaloRailSync(nextDelay, remaining);
+      }
+    }, delayMs);
+  }
+
+  window.__chathubSetSidebarWidth = (px) => {
+    const n = Math.round(Number(px) || 0);
+    if (n < 240 || n > 520) return;
+    if (n === targetSidebarX && compensatedOffsets.size > 0) return;
+    targetSidebarX = n;
+    if (isZaloRailEffectivelyHidden() && !syncZaloLeftRailLayout()) {
+      scheduleZaloRailSync(200, [600, 1500]);
+    }
+  };
+
+  window.__chathubToggleZaloRail = () => {
+    if (unifiedModeActive) return true;
+    zaloRailHidden = !zaloRailHidden;
+    syncZaloLeftRailLayout();
+    return zaloRailHidden;
+  };
 
   window.__chathubToggleInfoPanel = () => {
     const selectors = [
@@ -316,6 +613,17 @@
   window.__chathubSetActive = (active) => {
     isTabActiveInApp = Boolean(active);
     if (isTabActiveInApp) {
+      if (isZaloRailEffectivelyHidden() && window.innerWidth >= targetSidebarX + 360) {
+        const chatListPane = findZaloChatListPane(cachedZaloRailEl);
+        if (
+          !chatListPane ||
+          Math.abs(Math.round(chatListPane.getBoundingClientRect().right) - targetSidebarX) > 1
+        ) {
+          if (!syncZaloLeftRailLayout()) {
+            scheduleZaloRailSync(120, [400]);
+          }
+        }
+      }
       setTimeout(() => tryAutoActivateZalo(true), 60);
       setTimeout(() => tryAutoActivateZalo(true), 400);
     }
@@ -567,6 +875,580 @@
     observeModalHostAndPortals(document.getElementById('root'));
   }
 
+  // ---------------------------------------------------------------------------
+  // Unified Inbox Integration (Active-Only Diffed Scraping + Lightbox Auto-Yield)
+  // ---------------------------------------------------------------------------
+  let unifiedScrapeTimer = null;
+  let unifiedPollTimer = null;
+  let convListObserver = null;
+  let observedConvListEl = null;
+  let lastUnifiedFingerprint = '';
+  let lastOverlayYielded = false;
+  let lastZaloUserInputTs = 0;
+
+  const ZALO_TIME_RE =
+    /^(?:vài\s+giây|vừa\s+xong|hôm\s+qua|hôm\s+nay|just\s+now|now|yesterday|today|\d+\s*(?:giây|phút|phut|giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|s|m|p|h|g|d|w)|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|t[2-7]|cn)$/i;
+  const ZALO_PROMO_RE = /(?:zbusiness|nâng\s+cấp\s+ngay|ưu\s+đãi\s+sắp\s+kết\s+thúc)/i;
+
+  function markZaloUserInput() {
+    lastZaloUserInputTs = performance.now();
+  }
+  window.addEventListener('keydown', markZaloUserInput, { capture: true, passive: true });
+  window.addEventListener('input', markZaloUserInput, { capture: true, passive: true });
+
+  function normalizeZaloTitleKey(title) {
+    return (title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function isZaloAuthScreen() {
+    if (/\/login|id\.zalo\.me/i.test(window.location.href)) return true;
+    if (document.getElementById('contact-search-input')) return false;
+    return Boolean(
+      document.querySelector(
+        '.qrcode, [class*="qr-code" i], [class*="login-page" i], [data-translate-inner*="STR_LOGIN" i]'
+      )
+    );
+  }
+
+  function findZaloConversationListRoot() {
+    const byId = document.getElementById('conversationListId');
+    if (byId && byId.isConnected) return byId;
+    const chatListPane = findZaloChatListPane(cachedZaloRailEl);
+    if (chatListPane && chatListPane.isConnected) {
+      const candidate = chatListPane.querySelector(
+        '[id*="conversationList" i], [class*="conv-list" i], [class*="ReactVirtualized__Grid"], [role="list"], [role="grid"]'
+      );
+      if (candidate) return candidate;
+      return chatListPane;
+    }
+    return null;
+  }
+
+  function addUniqueRow(rows, seen, el, rect) {
+    if (seen.has(el)) return;
+    for (let j = 0; j < rows.length; j += 1) {
+      const prev = rows[j].el;
+      if (prev.contains(el) || el.contains(prev)) {
+        return;
+      }
+    }
+    seen.add(el);
+    rows.push({ el, rect });
+  }
+
+  function collectZaloConversationRows(root) {
+    if (!root) return [];
+    const pane = findZaloChatListPane(cachedZaloRailEl) || root;
+    const paneRect = pane.getBoundingClientRect();
+    const searchEl = document.querySelector(
+      '#contact-search-input, input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    const headerBottom = searchEl
+      ? Math.max(40, searchEl.getBoundingClientRect().bottom + 16)
+      : 48;
+    const minRowWidth = Math.max(160, Math.min(260, paneRect.width * 0.65));
+
+    const seen = new Set();
+    const rows = [];
+
+    // Strategy 1: Known Zalo conversation item selectors.
+    const primary = root.querySelectorAll(
+      '.msg-item, .chat-item, [id^="conv-item-"], [id^="msg-item-"], [id^="friend-item-"], [data-id*="Conv" i], [data-id*="MsgItem" i], [class*="conv-item" i], [class*="msg-item" i], [role="listitem"]'
+    );
+    for (let i = 0; i < primary.length && rows.length < 40; i += 1) {
+      const el = primary[i];
+      if (!(el instanceof Element)) continue;
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (/conv-item-(?:title|body|content|avatar|message)|msg-item-(?:title|body|avatar)/i.test(cls)) {
+        continue;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.height < 46 || r.height > 116 || r.width < minRowWidth) continue;
+      if (r.top < headerBottom - 16 || r.top > window.innerHeight + 360) continue;
+      if (searchEl && el.contains(searchEl)) continue;
+      addUniqueRow(rows, seen, el, r);
+    }
+
+    // Strategy 2 (Class-agnostic geometric fallback): climb from avatar images/badges inside
+    // the chat list column to each ~52-112px tall full-width row container.
+    if (rows.length === 0) {
+      const searchScope = pane && pane.isConnected ? pane : root;
+      const avatarAnchors = searchScope.querySelectorAll(
+        'img[src^="https://"], .zavatar, [class*="avatar" i], canvas'
+      );
+      const limit = Math.min(avatarAnchors.length, 160);
+      for (let i = 0; i < limit && rows.length < 40; i += 1) {
+        const av = avatarAnchors[i];
+        const ar = av.getBoundingClientRect();
+        if (ar.width < 18 || ar.width > 76 || ar.height < 18 || ar.height > 76) continue;
+        if (ar.left > paneRect.left + 96) continue;
+        if (ar.top < headerBottom - 8 || ar.top > window.innerHeight + 360) continue;
+
+        let cur = av.parentElement;
+        let best = null;
+        let bestRect = null;
+        let depth = 0;
+        while (cur && cur !== searchScope && cur !== document.body && depth < 8) {
+          const cr = cur.getBoundingClientRect();
+          if (cr.height > 120) break;
+          if (
+            cr.height >= 48 &&
+            cr.height <= 116 &&
+            cr.width >= minRowWidth &&
+            cr.top >= headerBottom - 16 &&
+            (!searchEl || !cur.contains(searchEl)) &&
+            (cur.textContent || '').trim().length > 0
+          ) {
+            best = cur;
+            bestRect = cr;
+          }
+          cur = cur.parentElement;
+          depth += 1;
+        }
+        if (best && bestRect) {
+          addUniqueRow(rows, seen, best, bestRect);
+        }
+      }
+    }
+
+    rows.sort((a, b) => a.rect.top - b.rect.top);
+    return rows;
+  }
+
+  function extractZaloRowInfo(rowEl, rowRect) {
+    const fullText = (rowEl.textContent || '').trim();
+    if (!fullText || ZALO_PROMO_RE.test(fullText)) return null;
+
+    // Title
+    let title = '';
+    const titleNode = rowEl.querySelector(
+      '.conv-item-title__name, [class*="conv-item-title"] [class*="name"], [class*="item-title-name"]'
+    );
+    if (titleNode) {
+      title = (titleNode.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+
+    // Time label (top-right)
+    let timeLabel = '';
+    const timeNode = rowEl.querySelector(
+      '.conv-item-title__more, [class*="conv-time"], [class*="time"]'
+    );
+    if (timeNode) {
+      const candidate = (timeNode.textContent || '').replace(/\s+/g, ' ').trim();
+      if (ZALO_TIME_RE.test(candidate)) {
+        timeLabel = candidate;
+      }
+    }
+
+    // Snippet (bottom-left)
+    let snippet = '';
+    const snippetNode = rowEl.querySelector(
+      '.conv-message, [class*="conv-message"], .conv-item-body__main'
+    );
+    if (snippetNode) {
+      snippet = (snippetNode.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+
+    // Fallback text-node scan when Zalo obfuscates class names.
+    if (!title || (!snippet && !timeLabel)) {
+      const parts = [];
+      const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      let scanned = 0;
+      while (node && scanned < 60) {
+        scanned += 1;
+        const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (txt && node.parentElement) {
+          const pr = node.parentElement.getBoundingClientRect();
+          // Skip left avatar member-count badges (e.g. "20", "73", "58") while keeping compact rows.
+          const isAvatarBadgeNum = pr.left < rowRect.left + 74 && /^\d{1,3}\+?$/.test(txt);
+          if (pr.width > 0 && pr.height > 0 && pr.left >= rowRect.left + 44 && !isAvatarBadgeNum) {
+            parts.push({ text: txt, top: pr.top, left: pr.left, right: pr.right });
+          }
+        }
+        node = walker.nextNode();
+      }
+      parts.sort((a, b) => (Math.abs(a.top - b.top) > 6 ? a.top - b.top : a.left - b.left));
+
+      if (!title) {
+        for (const p of parts) {
+          if (!ZALO_TIME_RE.test(p.text) && !/^\d{1,3}\+?$/.test(p.text)) {
+            title = p.text;
+            break;
+          }
+        }
+      }
+      if (!timeLabel) {
+        for (const p of parts) {
+          if (p.right >= rowRect.right - 110 && ZALO_TIME_RE.test(p.text)) {
+            timeLabel = p.text;
+            break;
+          }
+        }
+      }
+      if (!snippet) {
+        const lowerParts = parts
+          .filter(
+            (p) =>
+              p.text !== title &&
+              p.text !== timeLabel &&
+              !(p.left >= rowRect.left + rowRect.width * 0.65 && /^\d{1,3}\+?$/.test(p.text))
+          )
+          .map((p) => p.text);
+        snippet = lowerParts.join(' ').trim();
+      }
+    }
+
+    if (!title) return null;
+
+    // Avatar URL (pick first https image in the left avatar column).
+    let avatarUrl = null;
+    const imgs = rowEl.querySelectorAll('img[src]');
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
+      const src = img.getAttribute('src') || '';
+      if (!src.startsWith('https://')) continue;
+      const ir = img.getBoundingClientRect();
+      if (ir.width >= 18 && ir.width <= 76 && ir.left <= rowRect.left + 84) {
+        avatarUrl = src;
+        break;
+      }
+    }
+
+    // Unread detection: STRICTLY check trailing right side of row so group member counts on avatars
+    // (e.g. 20, 73, 58 at left <= 80px) are NEVER misread as unread badges.
+    let unreadCount = 0;
+    let unread = false;
+    const cls = typeof rowEl.className === 'string' ? rowEl.className : '';
+    if (/\bunread\b/i.test(cls)) {
+      unread = true;
+    }
+    const rightThreshold = rowRect.left + rowRect.width * 0.65;
+    const explicitBadges = Array.from(
+      rowEl.querySelectorAll('.z-noti-badge, [class*="unread"], [class*="badge"]')
+    );
+    const genericNodes = Array.from(rowEl.querySelectorAll('span, div')).reverse().slice(0, 60);
+    const candidates = explicitBadges.concat(genericNodes);
+    for (let i = 0; i < candidates.length; i += 1) {
+      const b = candidates[i];
+      if (b.childElementCount > 0) continue;
+      const txt = (b.textContent || '').trim();
+      if (!/^(\d{1,2}\+?|\d{2}\+|99\+|N)$/i.test(txt)) continue;
+      const br = b.getBoundingClientRect();
+      if (br.left < rightThreshold || br.width < 8 || br.width > 40 || br.height < 8 || br.height > 28) {
+        continue;
+      }
+      const isFilledPill = (el) => {
+        if (!el) return false;
+        const bg = window.getComputedStyle(el).backgroundColor || '';
+        return Boolean(bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent');
+      };
+      const parentPill =
+        b.parentElement &&
+        b.parentElement !== rowEl &&
+        b.parentElement.getBoundingClientRect().width <= 44 &&
+        b.parentElement.getBoundingClientRect().height <= 30 &&
+        isFilledPill(b.parentElement);
+      if (isFilledPill(b) || parentPill) {
+        unread = true;
+        if (/^99\+$/i.test(txt)) {
+          unreadCount = 100;
+        } else {
+          const parsed = parseInt(txt, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            unreadCount = parsed;
+          }
+        }
+        break;
+      }
+    }
+
+    const muted = Boolean(
+      rowEl.querySelector('[class*="mute" i], [class*="bell-off" i], [class*="bell-slash" i]')
+    );
+    const pinned = Boolean(rowEl.querySelector('[class*="pin" i]'));
+
+    const cs = window.getComputedStyle(rowEl);
+    const bg = cs.backgroundColor || '';
+    const active =
+      /\b(?:selected|active)\b/i.test(cls) ||
+      rowEl.getAttribute('aria-selected') === 'true' ||
+      /rgb\(\s*229\s*,\s*239\s*,\s*255\s*\)|rgb\(\s*232\s*,\s*243\s*,\s*255\s*\)/i.test(bg);
+
+    const staticQaIdRe = /^(?:div_|btn_|tab_|conv-item$)/i;
+    const elemId = rowEl.id && !staticQaIdRe.test(rowEl.id) ? rowEl.id : '';
+    const convId = rowEl.getAttribute('data-conv-id') || '';
+    const dataIdAttr = rowEl.getAttribute('data-id') || '';
+    const dataId = dataIdAttr && !staticQaIdRe.test(dataIdAttr) ? dataIdAttr : '';
+    const rawId = elemId || convId || dataId || `title:${normalizeZaloTitleKey(title)}`;
+
+    return {
+      id: rawId,
+      title,
+      snippet,
+      time_label: timeLabel,
+      avatar_url: avatarUrl,
+      unread,
+      unread_count: unreadCount || (unread ? 1 : 0),
+      muted,
+      active,
+      pinned,
+    };
+  }
+
+  function attachZaloConvListObserver(root) {
+    if (!root || observedConvListEl === root) return;
+    if (convListObserver) {
+      convListObserver.disconnect();
+    }
+    observedConvListEl = root;
+    convListObserver = new MutationObserver(() => {
+      if (unifiedModeActive) {
+        scheduleZaloUnifiedScrape(700);
+      }
+    });
+    convListObserver.observe(root, { childList: true, subtree: true });
+  }
+
+  function scrapeZaloThreads() {
+    if (isZaloAuthScreen()) {
+      return {
+        status: 'auth',
+        threads: [],
+        diag: `auth url=${window.location.hostname} vw=${window.innerWidth} vh=${window.innerHeight}`,
+      };
+    }
+    const root = findZaloConversationListRoot();
+    if (!root) {
+      return {
+        status: 'loading',
+        threads: [],
+        diag: `no_root search=${Boolean(document.getElementById('contact-search-input'))} vw=${window.innerWidth} vh=${window.innerHeight}`,
+      };
+    }
+    attachZaloConvListObserver(root);
+
+    const rows = collectZaloConversationRows(root);
+    const threads = [];
+    const seenIds = new Set();
+    for (let i = 0; i < rows.length && threads.length < 30; i += 1) {
+      const info = extractZaloRowInfo(rows[i].el, rows[i].rect);
+      if (!info) continue;
+      if (seenIds.has(info.id)) {
+        const titleFallback = `title:${normalizeZaloTitleKey(info.title)}`;
+        info.id = seenIds.has(titleFallback) ? `${titleFallback}#${i}` : titleFallback;
+      }
+      seenIds.add(info.id);
+      threads.push(info);
+    }
+
+    return {
+      status: threads.length > 0 ? 'ready' : 'loading',
+      threads,
+      diag: `root=${root.tagName}#${root.id || ''} rows=${rows.length} out=${threads.length} vw=${window.innerWidth} vh=${window.innerHeight}`,
+    };
+  }
+
+  function hasZaloFullscreenOverlay() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 400 || vh < 300) return false;
+    const candidates = document.querySelectorAll(
+      '#image-show__thumb, .image-show, [class*="image-show" i], [class*="media-viewer" i], .zl-modal, .z-modal, [role="dialog"]'
+    );
+    for (let i = 0; i < candidates.length; i += 1) {
+      const el = candidates[i];
+      const r = el.getBoundingClientRect();
+      if (r.left <= 80 && r.width >= vw * 0.6 && r.height >= vh * 0.55) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function checkZaloOverlayYield() {
+    const yielded = unifiedModeActive ? hasZaloFullscreenOverlay() : false;
+    if (yielded !== lastOverlayYielded) {
+      lastOverlayYielded = yielded;
+      sendIpc({ action: 'overlay_yield', yielded });
+    }
+  }
+
+  function pushZaloUnifiedSnapshot(force) {
+    if (!unifiedModeActive) return;
+    const elapsed = performance.now() - lastZaloUserInputTs;
+    if (!force && lastZaloUserInputTs > 0 && elapsed < 700) {
+      scheduleZaloUnifiedScrape(Math.ceil(700 - elapsed) + 60);
+      return;
+    }
+    const snapshot = scrapeZaloThreads();
+    const fp = nativeStringify({ status: snapshot.status, threads: snapshot.threads });
+    if (!force && fp === lastUnifiedFingerprint) return;
+    lastUnifiedFingerprint = fp;
+    sendIpc({
+      action: 'threads_snapshot',
+      status: snapshot.status,
+      threads: snapshot.threads,
+      query: snapshot.diag || '',
+    });
+  }
+
+  function scheduleZaloUnifiedScrape(delayMs) {
+    if (!unifiedModeActive || unifiedScrapeTimer) return;
+    unifiedScrapeTimer = setTimeout(() => {
+      unifiedScrapeTimer = null;
+      pushZaloUnifiedSnapshot(false);
+    }, delayMs);
+  }
+
+  let zaloOverlayCheckTimer = null;
+
+  function stopZaloUnifiedPolling() {
+    if (unifiedScrapeTimer) {
+      clearTimeout(unifiedScrapeTimer);
+      unifiedScrapeTimer = null;
+    }
+    if (unifiedPollTimer) {
+      clearInterval(unifiedPollTimer);
+      unifiedPollTimer = null;
+    }
+    if (zaloOverlayCheckTimer) {
+      clearTimeout(zaloOverlayCheckTimer);
+      zaloOverlayCheckTimer = null;
+    }
+    if (convListObserver) {
+      convListObserver.disconnect();
+      convListObserver = null;
+      observedConvListEl = null;
+    }
+  }
+
+  function scheduleZaloOverlayYieldCheck(delayMs) {
+    if (!unifiedModeActive) return;
+    if (zaloOverlayCheckTimer) clearTimeout(zaloOverlayCheckTimer);
+    zaloOverlayCheckTimer = setTimeout(() => {
+      zaloOverlayCheckTimer = null;
+      checkZaloOverlayYield();
+    }, delayMs);
+  }
+
+  document.addEventListener(
+    'click',
+    () => {
+      if (unifiedModeActive) scheduleZaloOverlayYieldCheck(80);
+    },
+    { capture: true, passive: true }
+  );
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (unifiedModeActive && event.key === 'Escape') {
+        scheduleZaloOverlayYieldCheck(80);
+      }
+    },
+    { capture: true, passive: true }
+  );
+
+  window.__chathubSetUnifiedActive = (enabled) => {
+    const next = Boolean(enabled);
+    if (unifiedModeActive === next) {
+      if (next) {
+        pushZaloUnifiedSnapshot(true);
+        checkZaloOverlayYield();
+      }
+      return;
+    }
+    unifiedModeActive = next;
+    // Lock Zalo's blue left rail hidden in Unified mode; restore user's choice when leaving.
+    syncZaloLeftRailLayout();
+
+    if (unifiedModeActive) {
+      stopZaloUnifiedPolling();
+      tryAutoActivateZalo(true);
+      lastUnifiedFingerprint = '';
+      pushZaloUnifiedSnapshot(true);
+      checkZaloOverlayYield();
+      unifiedPollTimer = setInterval(() => {
+        if (!unifiedModeActive) return;
+        pushZaloUnifiedSnapshot(false);
+        checkZaloOverlayYield();
+      }, 2400);
+    } else {
+      stopZaloUnifiedPolling();
+      checkZaloOverlayYield();
+    }
+  };
+
+  function clickZaloRowByMatch(threadId, fallbackTitle) {
+    const root = findZaloConversationListRoot();
+    if (!root) return false;
+    const rows = collectZaloConversationRows(root);
+    const targetTitleKey = normalizeZaloTitleKey(fallbackTitle);
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const info = extractZaloRowInfo(rows[i].el, rows[i].rect);
+      if (!info) continue;
+      if (info.id === threadId || (targetTitleKey && normalizeZaloTitleKey(info.title) === targetTitleKey)) {
+        try {
+          rows[i].el.click();
+          if (unifiedModeActive) {
+            scheduleZaloUnifiedScrape(320);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  window.__chathubOpenThread = (threadId, fallbackTitle) => {
+    if (clickZaloRowByMatch(threadId, fallbackTitle)) {
+      return true;
+    }
+    // Fallback: if Zalo's virtualized list was scrolled down, jump to top and retry once.
+    const root = findZaloConversationListRoot();
+    if (!root) return false;
+    const scrollers = [root, ...root.querySelectorAll('div')];
+    for (let i = 0; i < Math.min(scrollers.length, 24); i += 1) {
+      const el = scrollers[i];
+      if (el.scrollTop > 0) {
+        el.scrollTop = 0;
+      }
+    }
+    setTimeout(() => {
+      clickZaloRowByMatch(threadId, fallbackTitle);
+    }, 120);
+    return true;
+  };
+
+  window.__chathubFocusSearch = (query) => {
+    const searchInput = document.querySelector(
+      '#contact-search-input, input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    if (!(searchInput instanceof HTMLInputElement)) return false;
+    try {
+      searchInput.focus();
+      const q = typeof query === 'string' ? query.trim() : '';
+      if (q) {
+        const nativeSetter = Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          'value'
+        )?.set;
+        if (nativeSetter) {
+          nativeSetter.call(searchInput, q);
+        } else {
+          searchInput.value = q;
+        }
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   function scheduleUnreadPoll() {
     const delay = isTabActiveInApp ? 6000 : 10000;
     setTimeout(() => {
@@ -576,11 +1458,25 @@
   }
 
   injectZaloPolishStyle();
+  applyRootRailClass();
 
   window.addEventListener('online', notifyConnectionState);
   window.addEventListener('offline', notifyConnectionState);
+  window.addEventListener(
+    'resize',
+    () => {
+      if (isDispatchingSyntheticResize) return;
+      if (isZaloRailEffectivelyHidden() && window.innerWidth < targetSidebarX + 360) {
+        restoreCompensatedOffsets();
+      } else if (isZaloRailEffectivelyHidden()) {
+        scheduleZaloRailSync(140);
+      }
+    },
+    { passive: true }
+  );
   window.addEventListener('load', () => {
     injectZaloPolishStyle();
+    scheduleZaloRailSync(120, [450, 1200, 2500, 4500]);
     syncUnreadCount();
     notifyConnectionState();
     observeTitle();
@@ -592,6 +1488,7 @@
   });
 
   if (document.readyState !== 'loading') {
+    scheduleZaloRailSync(120, [450, 1200, 2500, 4500]);
     syncUnreadCount();
     notifyConnectionState();
     observeTitle();
@@ -602,6 +1499,7 @@
     window.addEventListener(
       'DOMContentLoaded',
       () => {
+        scheduleZaloRailSync(150, [500, 1400, 2600, 4800]);
         syncUnreadCount();
         notifyConnectionState();
         observeTitle();

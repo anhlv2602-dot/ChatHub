@@ -1,0 +1,1146 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>ChatHub — Tất cả</title>
+  <style>
+    :root {
+      --bg-light: #ffffff;
+      --bg-dark: #1d1e21;
+      --surface-light: #f2f3f5;
+      --surface-dark: #2a2c31;
+      --surface-hover-light: #f3f5f8;
+      --surface-hover-dark: #282a30;
+      --surface-active-light: #eaf3ff;
+      --surface-active-dark: #1f324d;
+      --border-light: rgba(0, 0, 0, 0.08);
+      --border-dark: rgba(255, 255, 255, 0.09);
+
+      --text-primary-light: #1c1e21;
+      --text-primary-dark: #f2f3f5;
+      --text-secondary-light: #606770;
+      --text-secondary-dark: #a0a6b0;
+      --text-muted-light: #8a8f98;
+      --text-muted-dark: #757c87;
+
+      --accent-light: #0068ff;
+      --accent-dark: #4da3ff;
+      --accent-soft-light: rgba(0, 104, 255, 0.11);
+      --accent-soft-dark: rgba(77, 163, 255, 0.18);
+
+      --warn-bg-light: #fff8e6;
+      --warn-bg-dark: #332a14;
+      --warn-text-light: #8a5a00;
+      --warn-text-dark: #ffd166;
+      --warn-border-light: rgba(138, 90, 0, 0.16);
+      --warn-border-dark: rgba(255, 209, 102, 0.22);
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-hover: var(--surface-hover-light);
+      --surface-active: var(--surface-active-light);
+      --border: var(--border-light);
+      --text-primary: var(--text-primary-light);
+      --text-secondary: var(--text-secondary-light);
+      --text-muted: var(--text-muted-light);
+      --accent: var(--accent-light);
+      --accent-soft: var(--accent-soft-light);
+      --warn-bg: var(--warn-bg-light);
+      --warn-text: var(--warn-text-light);
+      --warn-border: var(--warn-border-light);
+
+      color-scheme: light dark;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-hover: var(--surface-hover-dark);
+        --surface-active: var(--surface-active-dark);
+        --border: var(--border-dark);
+        --text-primary: var(--text-primary-dark);
+        --text-secondary: var(--text-secondary-dark);
+        --text-muted: var(--text-muted-dark);
+        --accent: var(--accent-dark);
+        --accent-soft: var(--accent-soft-dark);
+        --warn-bg: var(--warn-bg-dark);
+        --warn-text: var(--warn-text-dark);
+        --warn-border: var(--warn-border-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+        --surface-active: light-dark(var(--surface-active-light), var(--surface-active-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+        --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+        --warn-bg: light-dark(var(--warn-bg-light), var(--warn-bg-dark));
+        --warn-text: light-dark(var(--warn-text-light), var(--warn-text-dark));
+        --warn-border: light-dark(var(--warn-border-light), var(--warn-border-dark));
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    .shell {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border-right: 1px solid var(--border);
+    }
+
+    .header {
+      padding: 12px 14px 8px;
+      flex-shrink: 0;
+    }
+
+    .header-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .total-meta {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .search-form {
+      position: relative;
+      display: flex;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 11px;
+      width: 15px;
+      height: 15px;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 30px 0 34px;
+      border: none;
+      border-radius: 17px;
+      background: var(--surface);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 13px;
+      outline: none;
+      user-select: text;
+    }
+
+    .search-input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .search-input:focus-visible {
+      box-shadow: 0 0 0 2px var(--accent);
+    }
+
+    .search-clear {
+      position: absolute;
+      right: 7px;
+      width: 20px;
+      height: 20px;
+      border: none;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 14px;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+
+    .search-clear:hover {
+      background: var(--border);
+      color: var(--text-primary);
+    }
+
+    .search-clear[hidden] {
+      display: none;
+    }
+
+    .filters {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .filter-pill {
+      height: 28px;
+      padding: 0 11px;
+      border: none;
+      border-radius: 14px;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.1s ease, color 0.1s ease;
+    }
+
+    .filter-pill:hover {
+      background: var(--surface);
+      color: var(--text-primary);
+    }
+
+    .filter-pill[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .filter-pill:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .status-stack {
+      padding: 0 14px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .status-stack:empty {
+      display: none;
+    }
+
+    .status-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 10px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .status-action {
+      flex-shrink: 0;
+      border: none;
+      border-radius: 6px;
+      padding: 4px 8px;
+      background: var(--accent);
+      color: #ffffff;
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .status-action:hover {
+      filter: brightness(1.06);
+    }
+
+    .list {
+      flex: 1;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 2px 8px 12px;
+      scrollbar-width: none !important;
+    }
+
+    .row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 10px;
+      background: transparent;
+      color: inherit;
+      text-align: left;
+      font: inherit;
+      cursor: pointer;
+      transition: background-color 0.08s ease;
+    }
+
+    .row:hover {
+      background: var(--surface-hover);
+    }
+
+    .row[aria-selected="true"] {
+      background: var(--surface-active);
+    }
+
+    .row:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
+    .avatar-wrap {
+      position: relative;
+      width: 46px;
+      height: 46px;
+      flex-shrink: 0;
+    }
+
+    .avatar-img,
+    .avatar-fallback {
+      width: 46px;
+      height: 46px;
+      border-radius: 999px;
+      display: block;
+    }
+
+    .avatar-img {
+      object-fit: cover;
+      background: var(--surface);
+    }
+
+    .avatar-fallback {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      font-weight: 600;
+      color: #ffffff;
+      letter-spacing: -0.01em;
+    }
+
+    .service-corner {
+      position: absolute;
+      right: -2px;
+      bottom: -2px;
+      width: 20px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .row[aria-selected="true"] .service-corner {
+      background: var(--surface-active);
+    }
+
+    .row:hover:not([aria-selected="true"]) .service-corner {
+      background: var(--surface-hover);
+    }
+
+    .service-corner svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+    }
+
+    .meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .meta-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .row.is-unread .name {
+      font-weight: 700;
+    }
+
+    .time {
+      flex-shrink: 0;
+      font-size: 11.5px;
+      font-weight: 400;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .row.is-unread .time {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .meta-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .snippet {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .row.is-unread .snippet {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    .indicators {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .muted-icon {
+      width: 13px;
+      height: 13px;
+      color: var(--text-muted);
+      opacity: 0.85;
+    }
+
+    .unread-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+
+    .unread-pill {
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 9px;
+      background: #e03131;
+      color: #ffffff;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 18px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .row.is-muted .unread-pill {
+      background: var(--text-muted);
+    }
+
+    .empty-state {
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--text-secondary);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .deep-search-actions {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .deep-btn {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .deep-btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+  </style>
+</head>
+<body>
+  <main class="shell" aria-label="Hộp thư chung Messenger và Zalo">
+    <header class="header">
+      <div class="header-top">
+        <h1 class="title">Đoạn chat</h1>
+        <span id="total-meta" class="total-meta"></span>
+      </div>
+
+      <form id="search-form" class="search-form" novalidate>
+        <label for="search-input" class="visually-hidden">Tìm hội thoại trên Messenger và Zalo</label>
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        </svg>
+        <input
+          id="search-input"
+          class="search-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Tìm Messenger &amp; Zalo..."
+        >
+        <button id="search-clear" class="search-clear" type="button" hidden aria-label="Xóa từ khóa">×</button>
+        <button type="submit" class="visually-hidden">Mở kết quả đầu tiên</button>
+      </form>
+
+      <div class="filters" role="group" aria-label="Bộ lọc hội thoại">
+        <button class="filter-pill" type="button" data-filter="all" aria-pressed="true">Tất cả</button>
+        <button class="filter-pill" type="button" data-filter="unread" aria-pressed="false">Chưa đọc</button>
+        <button class="filter-pill" type="button" data-filter="messenger" aria-pressed="false">Messenger</button>
+        <button class="filter-pill" type="button" data-filter="zalo" aria-pressed="false">Zalo</button>
+      </div>
+    </header>
+
+    <section id="status-stack" class="status-stack" aria-live="polite"></section>
+    <section id="thread-list" class="list" role="listbox" aria-label="Danh sách đoạn chat hợp nhất"></section>
+  </main>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const IPC_TOKEN = '__IPC_TOKEN__';
+      const nativeStringify = JSON.stringify;
+      const nativePostMessage = (() => {
+        try {
+          if (
+            window.webkit &&
+            window.webkit.messageHandlers &&
+            window.webkit.messageHandlers.ipc &&
+            typeof window.webkit.messageHandlers.ipc.postMessage === 'function'
+          ) {
+            return window.webkit.messageHandlers.ipc.postMessage.bind(
+              window.webkit.messageHandlers.ipc
+            );
+          }
+          if (window.ipc && typeof window.ipc.postMessage === 'function') {
+            return window.ipc.postMessage.bind(window.ipc);
+          }
+        } catch {}
+        return null;
+      })();
+
+      function sendIpc(payload) {
+        if (!nativePostMessage) return;
+        try {
+          nativePostMessage(nativeStringify({ token: IPC_TOKEN, ...payload }));
+        } catch {}
+      }
+
+      const searchForm = document.getElementById('search-form');
+      const searchInput = document.getElementById('search-input');
+      const searchClear = document.getElementById('search-clear');
+      const totalMeta = document.getElementById('total-meta');
+      const statusStack = document.getElementById('status-stack');
+      const threadList = document.getElementById('thread-list');
+      const filterButtons = Array.from(document.querySelectorAll('.filter-pill'));
+
+      const AVATAR_PALETTE = [
+        '#3b82f6',
+        '#0ea5e9',
+        '#14b8a6',
+        '#6366f1',
+        '#8b5cf6',
+        '#ec4899',
+        '#f59e0b',
+        '#10b981',
+      ];
+
+      let currentFilter = 'all';
+      let searchQuery = '';
+      let latestState = {
+        threads: [],
+        messenger_status: 'loading',
+        zalo_status: 'loading',
+        active_service: 'messenger',
+        messenger_unread: 0,
+        zalo_unread: 0,
+      };
+      let visibleItems = [];
+
+      function normalizeVi(str) {
+        return String(str || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/đ/gi, 'd')
+          .toLowerCase()
+          .trim();
+      }
+
+      function computeInitials(name) {
+        const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+        if (parts.length === 0) return '?';
+        if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+        return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+      }
+
+      function pickAvatarColor(seed) {
+        let hash = 0;
+        const text = String(seed || '');
+        for (let i = 0; i < text.length; i += 1) {
+          hash = (hash * 31 + text.charCodeAt(i)) | 0;
+        }
+        return AVATAR_PALETTE[Math.abs(hash) % AVATAR_PALETTE.length];
+      }
+
+      function createSvgIcon(service) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('aria-hidden', 'true');
+        if (service === 'messenger') {
+          const p1 = document.createElementNS(ns, 'path');
+          p1.setAttribute('fill', '#0084ff');
+          p1.setAttribute(
+            'd',
+            'M12 2C6.36 2 2 6.13 2 11.68c0 2.9 1.19 5.49 3.13 7.26.16.15.26.36.27.58l.06 1.82c.02.58.62.96 1.15.72l2.03-.89c.18-.08.37-.09.56-.04.89.25 1.83.38 2.8.38 5.64 0 10-4.13 10-9.68S17.64 2 12 2Z'
+          );
+          const p2 = document.createElementNS(ns, 'path');
+          p2.setAttribute('fill', '#ffffff');
+          p2.setAttribute(
+            'd',
+            'm6.02 14.58 2.94-4.67c.47-.74 1.47-.93 2.17-.4l2.34 1.76c.22.16.51.16.72 0l3.16-2.4c.43-.32.98.18.69.63l-2.94 4.67c-.47.74-1.47.93-2.17.4l-2.34-1.76a.6.6 0 0 0-.72 0l-3.16 2.4c-.43.32-.98-.18-.69-.63Z'
+          );
+          svg.appendChild(p1);
+          svg.appendChild(p2);
+        } else {
+          svg.setAttribute('viewBox', '0 0 48 48');
+          const bg = document.createElementNS(ns, 'rect');
+          bg.setAttribute('x', '2');
+          bg.setAttribute('y', '2');
+          bg.setAttribute('width', '44');
+          bg.setAttribute('height', '44');
+          bg.setAttribute('rx', '13');
+          bg.setAttribute('fill', '#0068ff');
+
+          const bubble = document.createElementNS(ns, 'path');
+          bubble.setAttribute('fill', '#ffffff');
+          bubble.setAttribute('stroke', 'rgba(0,104,255,0.14)');
+          bubble.setAttribute('stroke-width', '1');
+          bubble.setAttribute(
+            'd',
+            'M14.5 3H33C40.2 3 45 7.8 45 15V28.8C45 36.2 39.2 40.5 31.2 40.5H20.8C17.4 40.5 14.5 39.6 12.2 38.2L7.5 39.9L9.8 35.1C7.9 32.4 7 28.8 7 24.4V15C7 8.4 10.2 3 14.5 3Z'
+          );
+
+          const z = document.createElementNS(ns, 'path');
+          z.setAttribute('fill', 'none');
+          z.setAttribute('stroke', '#0068ff');
+          z.setAttribute('stroke-width', '2.9');
+          z.setAttribute('stroke-linecap', 'round');
+          z.setAttribute('stroke-linejoin', 'round');
+          z.setAttribute('d', 'M10.4 16.4H17.8L10.4 28.0H18.0');
+
+          const aCircle = document.createElementNS(ns, 'circle');
+          aCircle.setAttribute('cx', '24.5');
+          aCircle.setAttribute('cy', '24.3');
+          aCircle.setAttribute('r', '3.1');
+          aCircle.setAttribute('fill', 'none');
+          aCircle.setAttribute('stroke', '#0068ff');
+          aCircle.setAttribute('stroke-width', '2.6');
+
+          const aStem = document.createElementNS(ns, 'path');
+          aStem.setAttribute('fill', 'none');
+          aStem.setAttribute('stroke', '#0068ff');
+          aStem.setAttribute('stroke-width', '2.6');
+          aStem.setAttribute('stroke-linecap', 'round');
+          aStem.setAttribute('d', 'M27.6 21.2V28.0');
+
+          const lStem = document.createElementNS(ns, 'path');
+          lStem.setAttribute('fill', 'none');
+          lStem.setAttribute('stroke', '#0068ff');
+          lStem.setAttribute('stroke-width', '2.7');
+          lStem.setAttribute('stroke-linecap', 'round');
+          lStem.setAttribute('d', 'M31.4 15.8V28.0');
+
+          const oCircle = document.createElementNS(ns, 'circle');
+          oCircle.setAttribute('cx', '38.1');
+          oCircle.setAttribute('cy', '24.3');
+          oCircle.setAttribute('r', '3.1');
+          oCircle.setAttribute('fill', 'none');
+          oCircle.setAttribute('stroke', '#0068ff');
+          oCircle.setAttribute('stroke-width', '2.6');
+
+          svg.appendChild(bg);
+          svg.appendChild(bubble);
+          svg.appendChild(z);
+          svg.appendChild(aCircle);
+          svg.appendChild(aStem);
+          svg.appendChild(lStem);
+          svg.appendChild(oCircle);
+        }
+        return svg;
+      }
+
+      function createMutedBellIcon() {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('class', 'muted-icon');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+        const p1 = document.createElementNS(ns, 'path');
+        p1.setAttribute('d', 'M13.73 21a2 2 0 0 1-3.46 0');
+        const p2 = document.createElementNS(ns, 'path');
+        p2.setAttribute('d', 'M18.63 13A17.89 17.89 0 0 1 18 8');
+        const p3 = document.createElementNS(ns, 'path');
+        p3.setAttribute('d', 'M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14');
+        const p4 = document.createElementNS(ns, 'path');
+        p4.setAttribute('d', 'M18 8a6 6 0 0 0-9.33-5');
+        const line = document.createElementNS(ns, 'line');
+        line.setAttribute('x1', '1');
+        line.setAttribute('y1', '1');
+        line.setAttribute('x2', '23');
+        line.setAttribute('y2', '23');
+        svg.appendChild(p1);
+        svg.appendChild(p2);
+        svg.appendChild(p3);
+        svg.appendChild(p4);
+        svg.appendChild(line);
+        return svg;
+      }
+
+      function openThread(item) {
+        if (!item) return;
+        sendIpc({
+          action: 'open_thread',
+          service: item.service,
+          thread_id: item.id,
+          title: item.title,
+        });
+      }
+
+      function renderStatusBanners() {
+        statusStack.textContent = '';
+        const banners = [];
+        const checks = [
+          { svc: 'messenger', label: 'Messenger', status: latestState.messenger_status },
+          { svc: 'zalo', label: 'Zalo', status: latestState.zalo_status },
+        ];
+        for (const c of checks) {
+          if (c.status === 'auth') {
+            banners.push({
+              svc: c.svc,
+              text: `${c.label} chưa đăng nhập`,
+              cta: `Mở ${c.label}`,
+            });
+          } else if (c.status === 'offline') {
+            banners.push({
+              svc: c.svc,
+              text: `${c.label} đang mất kết nối`,
+              cta: `Mở ${c.label}`,
+            });
+          } else if (c.status === 'loading') {
+            banners.push({
+              svc: c.svc,
+              text: `Đang tải danh sách ${c.label}...`,
+              cta: `Mở ${c.label}`,
+            });
+          }
+        }
+
+        for (const b of banners) {
+          const pill = document.createElement('div');
+          pill.className = 'status-pill';
+          const textEl = document.createElement('span');
+          textEl.textContent = b.text;
+          pill.appendChild(textEl);
+
+          if (b.cta) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'status-action';
+            btn.textContent = b.cta;
+            btn.addEventListener('click', () => {
+              sendIpc({ action: 'switch_tab', tab: b.svc });
+            });
+            pill.appendChild(btn);
+          }
+          statusStack.appendChild(pill);
+        }
+      }
+
+      function createFallbackAvatar(item) {
+        const fb = document.createElement('div');
+        fb.className = 'avatar-fallback';
+        fb.style.backgroundColor = pickAvatarColor(item.key || item.title);
+        fb.textContent = computeInitials(item.title);
+        return fb;
+      }
+
+      function buildThreadRow(item) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'row';
+        if (item.unread) btn.classList.add('is-unread');
+        if (item.muted) btn.classList.add('is-muted');
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', item.active ? 'true' : 'false');
+        btn.dataset.key = item.key;
+
+        const avatarWrap = document.createElement('div');
+        avatarWrap.className = 'avatar-wrap';
+
+        if (typeof item.avatar_url === 'string' && item.avatar_url.startsWith('https://')) {
+          const img = document.createElement('img');
+          img.className = 'avatar-img';
+          img.src = item.avatar_url;
+          img.alt = '';
+          img.decoding = 'async';
+          img.loading = 'lazy';
+          img.referrerPolicy = 'no-referrer';
+          img.addEventListener('error', () => {
+            if (img.parentElement === avatarWrap) {
+              avatarWrap.replaceChild(createFallbackAvatar(item), img);
+            }
+          });
+          avatarWrap.appendChild(img);
+        } else {
+          avatarWrap.appendChild(createFallbackAvatar(item));
+        }
+
+        const corner = document.createElement('span');
+        corner.className = 'service-corner';
+        corner.appendChild(createSvgIcon(item.service));
+        avatarWrap.appendChild(corner);
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+
+        const metaTop = document.createElement('div');
+        metaTop.className = 'meta-top';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'name';
+        nameEl.textContent = item.title;
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'time';
+        timeEl.textContent = item.time_label || '';
+
+        metaTop.appendChild(nameEl);
+        metaTop.appendChild(timeEl);
+
+        const metaBottom = document.createElement('div');
+        metaBottom.className = 'meta-bottom';
+
+        const snippetEl = document.createElement('span');
+        snippetEl.className = 'snippet';
+        snippetEl.textContent =
+          item.snippet || (item.service === 'messenger' ? 'Messenger' : 'Zalo');
+
+        const indicators = document.createElement('span');
+        indicators.className = 'indicators';
+
+        if (item.muted) {
+          indicators.appendChild(createMutedBellIcon());
+        }
+        if (item.unread) {
+          if (item.service === 'zalo' && item.unread_count > 0) {
+            const pill = document.createElement('span');
+            pill.className = 'unread-pill';
+            pill.textContent = item.unread_count > 99 ? '99+' : String(item.unread_count);
+            indicators.appendChild(pill);
+          } else {
+            const dot = document.createElement('span');
+            dot.className = 'unread-dot';
+            indicators.appendChild(dot);
+          }
+        }
+
+        metaBottom.appendChild(snippetEl);
+        metaBottom.appendChild(indicators);
+
+        meta.appendChild(metaTop);
+        meta.appendChild(metaBottom);
+
+        btn.appendChild(avatarWrap);
+        btn.appendChild(meta);
+
+        let lastPointerDownTs = 0;
+        btn.addEventListener('pointerdown', (event) => {
+          if (event.button !== 0) return;
+          lastPointerDownTs = performance.now();
+          openThread(item);
+        });
+        btn.addEventListener('click', (event) => {
+          if (event.detail !== 0 && performance.now() - lastPointerDownTs < 600) {
+            return;
+          }
+          openThread(item);
+        });
+
+        return btn;
+      }
+
+      function renderList() {
+        const qNorm = normalizeVi(searchQuery);
+        const allThreads = Array.isArray(latestState.threads) ? latestState.threads : [];
+
+        visibleItems = allThreads.filter((item) => {
+          if (currentFilter === 'unread' && !item.unread) return false;
+          if (currentFilter === 'messenger' && item.service !== 'messenger') return false;
+          if (currentFilter === 'zalo' && item.service !== 'zalo') return false;
+          if (qNorm) {
+            const hay = `${normalizeVi(item.title)} ${normalizeVi(item.snippet)}`;
+            if (!hay.includes(qNorm)) return false;
+          }
+          return true;
+        });
+
+        const totalUnread =
+          (Number(latestState.messenger_unread) || 0) + (Number(latestState.zalo_unread) || 0);
+        totalMeta.textContent = totalUnread > 0 ? `${totalUnread} chưa đọc` : `${allThreads.length} gần đây`;
+
+        renderStatusBanners();
+
+        const frag = document.createDocumentFragment();
+        if (visibleItems.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'empty-state';
+          const msg = document.createElement('div');
+          if (searchQuery.trim()) {
+            msg.textContent = `Không thấy "${searchQuery.trim()}" trong các cuộc trò chuyện gần nhất.`;
+          } else if (currentFilter === 'unread') {
+            msg.textContent = 'Không có tin nhắn chưa đọc.';
+          } else {
+            msg.textContent = 'Đang đồng bộ hội thoại từ Messenger và Zalo...';
+          }
+          empty.appendChild(msg);
+
+          if (searchQuery.trim()) {
+            const trimmed = searchQuery.trim();
+            const actions = document.createElement('div');
+            actions.className = 'deep-search-actions';
+
+            for (const target of [
+              { svc: 'messenger', label: `Tìm "${trimmed}" trên Messenger` },
+              { svc: 'zalo', label: `Tìm "${trimmed}" trên Zalo` },
+            ]) {
+              const deepBtn = document.createElement('button');
+              deepBtn.type = 'button';
+              deepBtn.className = 'deep-btn';
+              const textSpan = document.createElement('span');
+              textSpan.textContent = target.label;
+              const arrow = document.createElement('span');
+              arrow.textContent = '→';
+              deepBtn.appendChild(textSpan);
+              deepBtn.appendChild(arrow);
+              deepBtn.addEventListener('click', () => {
+                sendIpc({ action: 'deep_search', service: target.svc, query: trimmed });
+              });
+              actions.appendChild(deepBtn);
+            }
+            empty.appendChild(actions);
+          }
+
+          frag.appendChild(empty);
+        } else {
+          for (let i = 0; i < visibleItems.length; i += 1) {
+            frag.appendChild(buildThreadRow(visibleItems[i]));
+          }
+        }
+
+        const prevScrollTop = threadList.scrollTop;
+        const focusedRowKey =
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.classList.contains('row')
+            ? document.activeElement.dataset.key || ''
+            : '';
+
+        threadList.textContent = '';
+        threadList.appendChild(frag);
+        threadList.scrollTop = prevScrollTop;
+
+        if (focusedRowKey) {
+          const rows = threadList.querySelectorAll('.row');
+          for (let i = 0; i < rows.length; i += 1) {
+            if (rows[i].dataset.key === focusedRowKey) {
+              rows[i].focus({ preventScroll: true });
+              break;
+            }
+          }
+        }
+      }
+
+      for (const pill of filterButtons) {
+        pill.addEventListener('click', () => {
+          currentFilter = pill.dataset.filter || 'all';
+          for (const b of filterButtons) {
+            b.setAttribute('aria-pressed', b === pill ? 'true' : 'false');
+          }
+          renderList();
+        });
+      }
+
+      searchInput.addEventListener('input', () => {
+        searchQuery = searchInput.value;
+        searchClear.hidden = searchQuery.length === 0;
+        renderList();
+      });
+
+      // IME-safe Enter handling (Vietnamese Telex/VNI + WebKit bug 165004 Strategy 1 & 2):
+      // Never call preventDefault() during IME composition so the OS IME can confirm candidates.
+      let isImeComposing = false;
+      let lastCompositionEndAt = null;
+
+      searchInput.addEventListener('compositionstart', () => {
+        isImeComposing = true;
+      });
+      searchInput.addEventListener('compositionend', (event) => {
+        isImeComposing = false;
+        lastCompositionEndAt = event.timeStamp;
+      });
+
+      function isWithinImeConfirmWindow(event) {
+        if (event.isComposing || isImeComposing || event.keyCode === 229) {
+          return true;
+        }
+        return (
+          lastCompositionEndAt !== null &&
+          Math.abs(event.timeStamp - lastCompositionEndAt) < 50
+        );
+      }
+
+      searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          if (isWithinImeConfirmWindow(event)) {
+            return;
+          }
+          event.preventDefault();
+          if (visibleItems.length > 0) {
+            openThread(visibleItems[0]);
+          }
+        } else if (event.key === 'Escape' && searchInput.value) {
+          event.preventDefault();
+          searchInput.value = '';
+          searchQuery = '';
+          searchClear.hidden = true;
+          renderList();
+        }
+      });
+
+      searchForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (isWithinImeConfirmWindow(event)) {
+          return;
+        }
+        if (visibleItems.length > 0) {
+          openThread(visibleItems[0]);
+        }
+      });
+
+      searchClear.addEventListener('click', () => {
+        searchInput.value = '';
+        searchQuery = '';
+        searchClear.hidden = true;
+        renderList();
+        searchInput.focus();
+      });
+
+      threadList.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        const rows = Array.from(threadList.querySelectorAll('.row'));
+        if (rows.length === 0) return;
+        event.preventDefault();
+        const curIdx = rows.indexOf(document.activeElement);
+        const nextIdx =
+          event.key === 'ArrowDown'
+            ? (curIdx + 1 + rows.length) % rows.length
+            : (curIdx - 1 + rows.length) % rows.length;
+        rows[nextIdx].focus();
+      });
+
+      window.__chathubRenderUnified = (state) => {
+        if (!state || typeof state !== 'object') return;
+        latestState = state;
+        renderList();
+      };
+
+      renderList();
+    })();
+  </script>
+</body>
+</html>

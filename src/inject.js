@@ -428,6 +428,16 @@
   let patchedMainEl = null;
   let patchedSidebarEl = null;
   let patchedViewportKey = '';
+  let lastSentSidebarWidth = 0;
+
+  function reportMessengerSidebarWidth(mainEl) {
+    if (!mainEl || !mainEl.isConnected) return;
+    const left = Math.round(mainEl.getBoundingClientRect().left);
+    if (left < 240 || left > 520) return;
+    if (left === lastSentSidebarWidth) return;
+    lastSentSidebarWidth = left;
+    sendIpc({ action: 'sidebar_width', width: left });
+  }
 
   function isLayoutHealthy() {
     if (!isChatPath(window.location.pathname)) return true;
@@ -867,6 +877,7 @@
     ) {
       const cr = cachedFlattenedCardEl.getBoundingClientRect();
       if (cr.top <= 2 && cr.bottom >= vh - 2 && cr.width >= 220) {
+        reportMessengerSidebarWidth(mainEl);
         return true;
       }
     }
@@ -993,6 +1004,7 @@
     const mainRect = mainEl.getBoundingClientRect();
     if (mainRect.left >= 180) {
       mainEl.classList.add('chathub-pane-divider');
+      reportMessengerSidebarWidth(mainEl);
     } else {
       mainEl.classList.remove('chathub-pane-divider');
     }
@@ -1037,6 +1049,7 @@
     if (!mainEl) return;
 
     mainResizeObserver = new ResizeObserver(() => {
+      reportMessengerSidebarWidth(mainEl);
       scheduleSync(false);
       scheduleInfoPanelSync(100);
     });
@@ -1342,6 +1355,9 @@
     observedThreadListRoot = rootEl;
     threadListObserver = new MutationObserver(() => {
       scheduleUnreadSync(800);
+      if (unifiedModeActive) {
+        scheduleUnifiedScrape(650);
+      }
     });
     threadListObserver.observe(rootEl, { childList: true, subtree: true });
   }
@@ -1661,6 +1677,10 @@
         scheduleInfoPanelSync(320);
       }
       scheduleUnreadSync(700);
+      if (unifiedModeActive) {
+        scheduleUnifiedScrape(320);
+        checkMessengerOverlayYield();
+      }
     } else {
       cachedInfoPanelEl = null;
       cachedFlattenedCardEl = null;
@@ -1670,6 +1690,10 @@
       scheduleCardFlatten(220, [550, 1000], true);
       scheduleInfoPanelSync(240, [550, 1000]);
       scheduleUnreadSync(700);
+      if (unifiedModeActive) {
+        scheduleUnifiedScrape(450);
+        checkMessengerOverlayYield();
+      }
     }
   }
 
@@ -1761,6 +1785,382 @@
     },
     true
   );
+
+  // ---------------------------------------------------------------------------
+  // Unified Inbox Integration (Active-Only Diffed Scraping + Lightbox Auto-Yield)
+  // ---------------------------------------------------------------------------
+  let unifiedModeActive = false;
+  let unifiedScrapeTimer = null;
+  let unifiedPollTimer = null;
+  let lastUnifiedFingerprint = '';
+  let lastOverlayYielded = false;
+
+  const MSG_TIME_TOKEN_RE =
+    /^(?:vài\s+giây|vừa\s+xong|hôm\s+qua|hôm\s+nay|just\s+now|now|yesterday|today|<1m|\d+\s*(?:giây|phút|phut|giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|s|sec|m|p|min|h|g|hr|d|w|wk|mo|y|yr)|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}\s+thg\s+\d{1,2}|t[2-7]|cn|thứ\s+[2-7]|chủ\s+nhật|mon|tue|wed|thu|fri|sat|sun)$/i;
+  const MSG_NOISE_TEXT_RE =
+    /^(?:đang\s+hoạt\s+động|active\s+now|hoạt\s+động\s+\d+.*|đánh\s+dấu.*|mark\s+as.*|tùy\s+chọn.*|menu|more\s+options|chưa\s+đọc|unread)$/i;
+
+  function findMessengerAvatarUrl(rowEl, rowRect) {
+    const imgs = rowEl.querySelectorAll('img[src]');
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
+      const src = img.getAttribute('src') || '';
+      if (!src.startsWith('https://')) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width >= 20 && r.width <= 76 && r.left <= rowRect.left + 90) {
+        return src;
+      }
+    }
+    const svgImages = rowEl.querySelectorAll('image[href], image[xlink\\:href]');
+    for (let i = 0; i < svgImages.length; i += 1) {
+      const el = svgImages[i];
+      const href = el.getAttribute('href') || el.getAttribute('xlink:href') || '';
+      if (href.startsWith('https://')) {
+        return href;
+      }
+    }
+    return null;
+  }
+
+  function extractMessengerRowInfo(rowEl, linkEl, threadPath) {
+    const rowRect = rowEl.getBoundingClientRect();
+    const textParts = [];
+    const walker = document.createTreeWalker(linkEl, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    let scanned = 0;
+    while (node && scanned < 80) {
+      scanned += 1;
+      const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (raw && raw !== '·' && raw !== '•' && raw !== '–' && raw !== '-') {
+        const parent = node.parentElement;
+        if (
+          parent &&
+          !parent.closest('button, [role="button"], svg') &&
+          !MSG_NOISE_TEXT_RE.test(raw)
+        ) {
+          const pr = parent.getBoundingClientRect();
+          if (pr.width > 0 && pr.height > 0 && pr.left >= rowRect.left + 36) {
+            textParts.push({ text: raw, top: pr.top, left: pr.left });
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+
+    if (textParts.length === 0) return null;
+
+    // Sort visually top-to-bottom, left-to-right so title is always first.
+    textParts.sort((a, b) => (Math.abs(a.top - b.top) > 6 ? a.top - b.top : a.left - b.left));
+
+    const title = textParts[0].text;
+    if (!title) return null;
+
+    const rest = textParts.slice(1).map((p) => p.text.replace(/^[·•\s]+/, '').trim()).filter(Boolean);
+    let timeLabel = '';
+    if (rest.length > 0 && MSG_TIME_TOKEN_RE.test(rest[rest.length - 1])) {
+      timeLabel = rest.pop();
+    } else if (rest.length > 0) {
+      // Handle combined "snippet · 1 phút" inside a single text node.
+      const last = rest[rest.length - 1];
+      const splitIdx = Math.max(last.lastIndexOf('·'), last.lastIndexOf('•'));
+      if (splitIdx >= 0) {
+        const tail = last.slice(splitIdx + 1).trim();
+        if (MSG_TIME_TOKEN_RE.test(tail)) {
+          timeLabel = tail;
+          const head = last.slice(0, splitIdx).trim();
+          if (head) {
+            rest[rest.length - 1] = head;
+          } else {
+            rest.pop();
+          }
+        }
+      }
+    }
+
+    const snippet = rest.join(' ').trim();
+    const unread = isRowUnread(rowEl, rowRect);
+    const muted = Boolean(
+      rowEl.querySelector(
+        '[aria-label*="tắt thông báo" i], [aria-label*="muted" i], [aria-label*="tắt tiếng" i]'
+      )
+    );
+    const active =
+      window.location.pathname === threadPath ||
+      linkEl.getAttribute('aria-current') === 'page';
+
+    return {
+      id: threadPath,
+      title,
+      snippet,
+      time_label: timeLabel,
+      avatar_url: findMessengerAvatarUrl(rowEl, rowRect),
+      unread,
+      unread_count: unread ? 1 : 0,
+      muted,
+      active,
+      pinned: false,
+      _top: rowRect.top,
+    };
+  }
+
+  function scrapeMessengerThreads() {
+    if (!isChatPath(window.location.pathname)) {
+      const isAuth =
+        /\/(login|checkpoint|two_step_verification|recover)/i.test(window.location.pathname) ||
+        Boolean(document.querySelector('input[type="password"]'));
+      return {
+        status: isAuth ? 'auth' : 'loading',
+        threads: [],
+      };
+    }
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    const isSplit = mainLeft >= 180;
+
+    let links = null;
+    if (cachedThreadListRoot && cachedThreadListRoot.isConnected) {
+      links = cachedThreadListRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+      if (links.length === 0) {
+        cachedThreadListRoot = null;
+      }
+    }
+    if (!links || links.length === 0) {
+      const navRoot =
+        (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
+        document.querySelector('div[role="navigation"]');
+      if (navRoot) {
+        links = navRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+      if (!links || links.length === 0) {
+        links = document.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+    }
+
+    const seen = new Set();
+    const items = [];
+    for (let i = 0; i < links.length && items.length < 30; i += 1) {
+      const link = links[i];
+      let threadPath = '';
+      try {
+        threadPath = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+      } catch {
+        continue;
+      }
+      if (!threadPath || seen.has(threadPath)) continue;
+
+      const rect = link.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (isSplit && rect.left >= mainLeft) continue;
+      seen.add(threadPath);
+
+      if (!cachedThreadListRoot) {
+        const container = link.closest('[role="navigation"]') || link.closest('[role="grid"]');
+        if (container && container !== mainEl) {
+          cachedThreadListRoot = container;
+          attachThreadListObserver(container);
+        }
+      }
+
+      const rowEl = link.closest('[role="row"]') || link;
+      const info = extractMessengerRowInfo(rowEl, link, threadPath);
+      if (info) {
+        items.push(info);
+      }
+    }
+
+    // Preserve exact visual top-to-bottom order even when React virtualizer reuses DOM nodes.
+    items.sort((a, b) => a._top - b._top);
+    const cleaned = items.map(({ _top, ...rest }) => rest);
+
+    return {
+      status: cleaned.length > 0 ? 'ready' : 'loading',
+      threads: cleaned,
+    };
+  }
+
+  function hasMessengerFullscreenOverlay() {
+    if (/\/messages\/media\b/i.test(window.location.pathname)) {
+      return true;
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 400 || vh < 300) return false;
+    const dialogs = document.querySelectorAll('[role="dialog"]');
+    for (let i = 0; i < dialogs.length; i += 1) {
+      const d = dialogs[i];
+      const r = d.getBoundingClientRect();
+      if (r.left <= 80 && r.width >= vw * 0.62 && r.height >= vh * 0.55) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function checkMessengerOverlayYield() {
+    const yielded = unifiedModeActive ? hasMessengerFullscreenOverlay() : false;
+    if (yielded !== lastOverlayYielded) {
+      lastOverlayYielded = yielded;
+      sendIpc({ action: 'overlay_yield', yielded });
+    }
+  }
+
+  function pushMessengerUnifiedSnapshot(force) {
+    if (!unifiedModeActive) return;
+    const elapsed = performance.now() - lastUserActivityTs;
+    if (!force && lastUserActivityTs > 0 && elapsed < USER_QUIET_WINDOW_MS) {
+      scheduleUnifiedScrape(Math.ceil(USER_QUIET_WINDOW_MS - elapsed) + 60);
+      return;
+    }
+    const snapshot = scrapeMessengerThreads();
+    const fp = nativeStringify(snapshot);
+    if (!force && fp === lastUnifiedFingerprint) return;
+    lastUnifiedFingerprint = fp;
+    sendIpc({
+      action: 'threads_snapshot',
+      status: snapshot.status,
+      threads: snapshot.threads,
+    });
+  }
+
+  function scheduleUnifiedScrape(delayMs) {
+    if (!unifiedModeActive || unifiedScrapeTimer) return;
+    unifiedScrapeTimer = setTimeout(() => {
+      unifiedScrapeTimer = null;
+      pushMessengerUnifiedSnapshot(false);
+    }, delayMs);
+  }
+
+  let overlayCheckTimer = null;
+
+  function stopUnifiedPolling() {
+    if (unifiedScrapeTimer) {
+      clearTimeout(unifiedScrapeTimer);
+      unifiedScrapeTimer = null;
+    }
+    if (unifiedPollTimer) {
+      clearInterval(unifiedPollTimer);
+      unifiedPollTimer = null;
+    }
+    if (overlayCheckTimer) {
+      clearTimeout(overlayCheckTimer);
+      overlayCheckTimer = null;
+    }
+  }
+
+  function scheduleOverlayYieldCheck(delayMs) {
+    if (!unifiedModeActive) return;
+    if (overlayCheckTimer) clearTimeout(overlayCheckTimer);
+    overlayCheckTimer = setTimeout(() => {
+      overlayCheckTimer = null;
+      checkMessengerOverlayYield();
+    }, delayMs);
+  }
+
+  document.addEventListener(
+    'click',
+    () => {
+      if (unifiedModeActive) scheduleOverlayYieldCheck(80);
+    },
+    { capture: true, passive: true }
+  );
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (unifiedModeActive && event.key === 'Escape') {
+        scheduleOverlayYieldCheck(80);
+      }
+    },
+    { capture: true, passive: true }
+  );
+
+  window.__chathubSetUnifiedActive = (enabled) => {
+    const next = Boolean(enabled);
+    if (unifiedModeActive === next) {
+      if (next) {
+        pushMessengerUnifiedSnapshot(true);
+        checkMessengerOverlayYield();
+      }
+      return;
+    }
+    unifiedModeActive = next;
+    if (unifiedModeActive) {
+      stopUnifiedPolling();
+      lastUnifiedFingerprint = '';
+      pushMessengerUnifiedSnapshot(true);
+      checkMessengerOverlayYield();
+      unifiedPollTimer = setInterval(() => {
+        if (!unifiedModeActive) return;
+        pushMessengerUnifiedSnapshot(false);
+        checkMessengerOverlayYield();
+      }, 2400);
+    } else {
+      stopUnifiedPolling();
+      checkMessengerOverlayYield();
+    }
+  };
+
+  window.__chathubOpenThread = (threadId) => {
+    if (typeof threadId !== 'string' || !threadId) return false;
+    const normalized = threadId.trim();
+    if (!/^\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)/i.test(normalized)) {
+      return false;
+    }
+
+    const links = (cachedThreadListRoot && cachedThreadListRoot.isConnected
+      ? cachedThreadListRoot
+      : document
+    ).querySelectorAll(THREAD_LINK_SELECTOR);
+    for (let i = 0; i < links.length; i += 1) {
+      const link = links[i];
+      try {
+        const p = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+        if (p === normalized) {
+          link.click();
+          if (unifiedModeActive) {
+            scheduleUnifiedScrape(350);
+          }
+          return true;
+        }
+      } catch {}
+    }
+
+    // Fallback when the thread was scrolled out of React's virtualized list.
+    try {
+      window.location.assign(new URL(normalized, window.location.origin).toString());
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  window.__chathubFocusSearch = (query) => {
+    const searchInput = document.querySelector(
+      'input[type="search"], input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    if (!(searchInput instanceof HTMLInputElement)) return false;
+    try {
+      searchInput.focus();
+      const q = typeof query === 'string' ? query.trim() : '';
+      if (q) {
+        const nativeSetter = Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          'value'
+        )?.set;
+        if (nativeSetter) {
+          nativeSetter.call(searchInput, q);
+        } else {
+          searchInput.value = q;
+        }
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   // Adaptive unread polling (4s visible, 8s hidden) gated by the 700ms user-activity quiet window.
   function scheduleUnreadPoll() {

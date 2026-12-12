@@ -5,7 +5,7 @@
 ## Tính năng chính
 
 - **Gộp 2 nền tảng trong 1 cửa sổ macOS native liền mạch**:
-  - Thanh tiêu đề hợp nhất **Unified macOS Titlebar (`40px`)** tích hợp bộ chuyển đổi segmented **Messenger (`Cmd + 1`) / Zalo (`Cmd + 2`)** đặt chính giữa, loại bỏ hoàn toàn xung đột double-sidebar; chạy **2 `WKWebView` con song song** chuyển tab tức thì `0ms`, giữ nguyên WebSocket nền để nhận tin nhắn mới.
+  - Thanh tiêu đề hợp nhất **Unified macOS Titlebar (`40px`)** tích hợp bộ chuyển đổi segmented **Tất cả (`Cmd + 1`) / Messenger (`Cmd + 2`) / Zalo (`Cmd + 3`)** đặt chính giữa; tab **Tất cả (Unified Inbox)** hợp nhất danh sách hội thoại Messenger + Zalo theo thời gian thực với kiến trúc Overlay 0-reflow, tự ẩn khi xem ảnh toàn màn hình, giữ nguyên 100% tính năng chat gốc & E2EE.
   - Phiên đăng nhập tách biệt hoàn toàn (`WKWebsiteDataStore` riêng trên macOS 14+, hoặc xóa chọn lọc theo domain trên macOS 13) — đăng xuất Messenger không ảnh hưởng Zalo và ngược lại.
 - **Tối ưu giao diện & hiệu năng cho Messenger & Zalo**:
   - **Messenger**: Tự động ẩn thanh banner Facebook, ép phẳng khung chat & bảng thông tin tràn viền 4 cạnh bằng **FastDOM** (kèm đường kẻ phân tách `1px` và nút đóng `×` cho bảng thông tin), triệt dải thanh cuộn tím-xanh bằng `scrollbar-width: none`, cổng im lặng `700ms` lúc đang gõ/cuộn, và chặn chuyển hướng sang Bảng tin, Watch, Reels, Marketplace, Nhóm, Trò chơi.
@@ -25,9 +25,11 @@
 
 | Phím tắt | Tác dụng |
 | --- | --- |
-| `Cmd + 1` | Chuyển sang Messenger |
-| `Cmd + 2` | Chuyển sang Zalo |
+| `Cmd + 1` | Chuyển sang Tất cả (Hộp thư chung Messenger & Zalo) |
+| `Cmd + 2` | Chuyển sang Messenger |
+| `Cmd + 3` | Chuyển sang Zalo |
 | `Cmd + I` | Ẩn / Hiện bảng thông tin đoạn chat |
+| `Cmd + \` | Ẩn / Hiện thanh điều hướng trái của Zalo (Danh bạ / Cloud / Cài đặt) |
 | `Cmd + Shift + H` | Quay về trang chính của tab hiện tại |
 | `Cmd + R` | Tải lại tab hiện tại (hoặc thử lại khi mất mạng) |
 | `Cmd + =` / `Cmd + -` / `Cmd + 0` | Phóng to / Thu nhỏ / Mặc định |

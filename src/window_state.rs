@@ -41,6 +41,8 @@ pub struct WindowState {
     pub maximized: bool,
     #[serde(default)]
     pub active_service: ServiceId,
+    #[serde(default)]
+    pub unified_mode: bool,
 }
 
 impl Default for WindowState {
@@ -52,6 +54,7 @@ impl Default for WindowState {
             height: DEFAULT_HEIGHT,
             maximized: false,
             active_service: ServiceId::Messenger,
+            unified_mode: false,
         }
     }
 }
@@ -173,6 +176,7 @@ pub fn save_window_state(
     window: &Window,
     normal_bounds: &mut WindowBounds,
     active_service: ServiceId,
+    unified_mode: bool,
 ) {
     let Some(path) = state_file_path() else {
         return;
@@ -187,6 +191,7 @@ pub fn save_window_state(
         height: normal_bounds.height.max(MIN_HEIGHT),
         maximized: window.is_maximized(),
         active_service,
+        unified_mode,
     };
 
     let _ = save_window_state_to_path(&path, &state);
@@ -210,6 +215,7 @@ mod tests {
             height: 150,
             maximized: true,
             active_service: ServiceId::Zalo,
+            unified_mode: true,
         };
         save_window_state_to_path(&path, &state).unwrap();
         assert!(path.exists());
@@ -222,6 +228,7 @@ mod tests {
         assert_eq!(loaded.height, MIN_HEIGHT);
         assert!(loaded.maximized);
         assert_eq!(loaded.active_service, ServiceId::Zalo);
+        assert!(loaded.unified_mode);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -245,6 +252,7 @@ mod tests {
         .unwrap();
         let legacy = load_window_state_from_path(&path).unwrap();
         assert_eq!(legacy.active_service, ServiceId::Messenger);
+        assert!(!legacy.unified_mode);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

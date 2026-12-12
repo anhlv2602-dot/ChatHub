@@ -4,14 +4,16 @@ use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
 use tray_icon::menu::{AboutMetadata, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::service::ServiceId;
+use crate::unified::ViewTab;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     ToggleVisible,
-    SwitchService(ServiceId),
+    SwitchTab(ViewTab),
     GoHome,
     Reload,
     ToggleInfoPanel,
+    ToggleZaloRail,
     GoBack,
     GoForward,
     ZoomIn,
@@ -103,11 +105,20 @@ pub fn build_menus() -> AppMenus {
         true,
         cmd_accel(Code::KeyI),
     );
+    let view_toggle_zalo_rail = MenuItem::new(
+        "Ẩn / Hiện thanh điều hướng Zalo",
+        true,
+        cmd_accel(Code::Backslash),
+    );
     let view_zoom_reset = MenuItem::new("Kích thước mặc định", true, cmd_accel(Code::Digit0));
     let view_zoom_in = MenuItem::new("Phóng to", true, cmd_accel(Code::Equal));
     let view_zoom_out = MenuItem::new("Thu nhỏ", true, cmd_accel(Code::Minus));
     actions.insert(view_reload.id().clone(), MenuAction::Reload);
     actions.insert(view_toggle_info.id().clone(), MenuAction::ToggleInfoPanel);
+    actions.insert(
+        view_toggle_zalo_rail.id().clone(),
+        MenuAction::ToggleZaloRail,
+    );
     actions.insert(view_zoom_reset.id().clone(), MenuAction::ZoomReset);
     actions.insert(view_zoom_in.id().clone(), MenuAction::ZoomIn);
     actions.insert(view_zoom_out.id().clone(), MenuAction::ZoomOut);
@@ -118,6 +129,7 @@ pub fn build_menus() -> AppMenus {
         &[
             &view_reload,
             &view_toggle_info,
+            &view_toggle_zalo_rail,
             &PredefinedMenuItem::separator(),
             &view_zoom_reset,
             &view_zoom_in,
@@ -128,8 +140,9 @@ pub fn build_menus() -> AppMenus {
     )
     .expect("failed to build View submenu");
 
-    let nav_messenger = MenuItem::new("Messenger", true, cmd_accel(Code::Digit1));
-    let nav_zalo = MenuItem::new("Zalo", true, cmd_accel(Code::Digit2));
+    let nav_unified = MenuItem::new("Tất cả (Hộp thư chung)", true, cmd_accel(Code::Digit1));
+    let nav_messenger = MenuItem::new("Messenger", true, cmd_accel(Code::Digit2));
+    let nav_zalo = MenuItem::new("Zalo", true, cmd_accel(Code::Digit3));
     let nav_home = MenuItem::new(
         "Trang chính tab hiện tại",
         true,
@@ -138,13 +151,14 @@ pub fn build_menus() -> AppMenus {
     let nav_back = MenuItem::new("Quay lại", true, cmd_accel(Code::BracketLeft));
     let nav_forward = MenuItem::new("Đi tiếp", true, cmd_accel(Code::BracketRight));
     actions.insert(
-        nav_messenger.id().clone(),
-        MenuAction::SwitchService(ServiceId::Messenger),
+        nav_unified.id().clone(),
+        MenuAction::SwitchTab(ViewTab::Unified),
     );
     actions.insert(
-        nav_zalo.id().clone(),
-        MenuAction::SwitchService(ServiceId::Zalo),
+        nav_messenger.id().clone(),
+        MenuAction::SwitchTab(ViewTab::Messenger),
     );
+    actions.insert(nav_zalo.id().clone(), MenuAction::SwitchTab(ViewTab::Zalo));
     actions.insert(nav_home.id().clone(), MenuAction::GoHome);
     actions.insert(nav_back.id().clone(), MenuAction::GoBack);
     actions.insert(nav_forward.id().clone(), MenuAction::GoForward);
@@ -153,6 +167,7 @@ pub fn build_menus() -> AppMenus {
         "Điều hướng",
         true,
         &[
+            &nav_unified,
             &nav_messenger,
             &nav_zalo,
             &PredefinedMenuItem::separator(),
@@ -192,6 +207,7 @@ pub fn build_menus() -> AppMenus {
 
     // Tray context menu
     let tray_toggle_item = MenuItem::new("Ẩn ChatHub", true, None);
+    let tray_unified = MenuItem::new("Mở Tất cả (Hộp thư chung)", true, None);
     let tray_messenger = MenuItem::new("Mở Messenger", true, None);
     let tray_zalo = MenuItem::new("Mở Zalo", true, None);
     let tray_reload = MenuItem::new("Tải lại tab hiện tại", true, None);
@@ -201,12 +217,16 @@ pub fn build_menus() -> AppMenus {
 
     actions.insert(tray_toggle_item.id().clone(), MenuAction::ToggleVisible);
     actions.insert(
+        tray_unified.id().clone(),
+        MenuAction::SwitchTab(ViewTab::Unified),
+    );
+    actions.insert(
         tray_messenger.id().clone(),
-        MenuAction::SwitchService(ServiceId::Messenger),
+        MenuAction::SwitchTab(ViewTab::Messenger),
     );
     actions.insert(
         tray_zalo.id().clone(),
-        MenuAction::SwitchService(ServiceId::Zalo),
+        MenuAction::SwitchTab(ViewTab::Zalo),
     );
     actions.insert(tray_reload.id().clone(), MenuAction::Reload);
     actions.insert(
@@ -223,6 +243,7 @@ pub fn build_menus() -> AppMenus {
     tray_menu
         .append_items(&[
             &tray_toggle_item,
+            &tray_unified,
             &tray_messenger,
             &tray_zalo,
             &tray_reload,

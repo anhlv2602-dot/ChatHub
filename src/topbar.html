@@ -140,10 +140,10 @@
       align-items: center;
       justify-content: center;
       gap: 7px;
-      min-inline-size: 96px;
+      min-inline-size: 86px;
       min-block-size: 24px;
       height: 24px;
-      padding: 0 12px;
+      padding: 0 11px;
       border: none;
       border-radius: 7px;
       background: transparent;
@@ -179,8 +179,8 @@
     }
 
     .brand-icon {
-      width: 15px;
-      height: 15px;
+      width: 16px;
+      height: 16px;
       flex-shrink: 0;
       display: block;
     }
@@ -263,6 +263,10 @@
       transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
     }
 
+    .tool-btn[hidden] {
+      display: none;
+    }
+
     .tool-btn:hover {
       background: var(--btn-hover);
       color: var(--text-primary);
@@ -286,20 +290,38 @@
 
     <nav class="switcher" aria-label="Ứng dụng chat">
       <button
+        id="btn-unified"
+        class="seg-btn"
+        type="button"
+        data-tab="unified"
+        aria-pressed="false"
+        aria-label="Tất cả (⌘1)"
+        title="Tất cả — Messenger & Zalo (⌘1)"
+      >
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="13.5" height="11.5" rx="3.5" fill="#0068ff"/>
+          <rect x="8.5" y="9" width="13" height="11.5" rx="3.5" fill="#38bdf8" stroke="#ffffff" stroke-width="1.3"/>
+        </svg>
+        <span>Tất cả</span>
+        <span class="keycap" aria-hidden="true">⌘1</span>
+        <span id="badge-unified" class="badge" hidden></span>
+      </button>
+
+      <button
         id="btn-messenger"
         class="seg-btn"
         type="button"
-        data-service="messenger"
+        data-tab="messenger"
         aria-pressed="true"
-        aria-label="Messenger (⌘1)"
-        title="Messenger (⌘1)"
+        aria-label="Messenger (⌘2)"
+        title="Messenger (⌘2)"
       >
         <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
           <path fill="#0084ff" d="M12 2C6.36 2 2 6.13 2 11.68c0 2.9 1.19 5.49 3.13 7.26.16.15.26.36.27.58l.06 1.82c.02.58.62.96 1.15.72l2.03-.89c.18-.08.37-.09.56-.04.89.25 1.83.38 2.8.38 5.64 0 10-4.13 10-9.68S17.64 2 12 2Z"/>
           <path fill="#ffffff" d="m6.02 14.58 2.94-4.67c.47-.74 1.47-.93 2.17-.4l2.34 1.76c.22.16.51.16.72 0l3.16-2.4c.43-.32.98.18.69.63l-2.94 4.67c-.47.74-1.47.93-2.17.4l-2.34-1.76a.6.6 0 0 0-.72 0l-3.16 2.4c-.43.32-.98-.18-.69-.63Z"/>
         </svg>
         <span>Messenger</span>
-        <span class="keycap" aria-hidden="true">⌘1</span>
+        <span class="keycap" aria-hidden="true">⌘2</span>
         <span id="badge-messenger" class="badge" hidden></span>
         <span id="offline-messenger" class="offline-dot" hidden aria-hidden="true"></span>
       </button>
@@ -308,23 +330,42 @@
         id="btn-zalo"
         class="seg-btn"
         type="button"
-        data-service="zalo"
+        data-tab="zalo"
         aria-pressed="false"
-        aria-label="Zalo (⌘2)"
-        title="Zalo (⌘2)"
+        aria-label="Zalo (⌘3)"
+        title="Zalo (⌘3)"
       >
-        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="2" y="2" width="20" height="20" rx="5.5" fill="#0068ff"/>
-          <path fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" d="M7.5 8h9L7.5 16h9"/>
+        <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="2" y="2" width="44" height="44" rx="13" fill="#0068ff"/>
+          <path fill="#ffffff" stroke="rgba(0,104,255,0.14)" stroke-width="1" d="M14.5 3H33C40.2 3 45 7.8 45 15V28.8C45 36.2 39.2 40.5 31.2 40.5H20.8C17.4 40.5 14.5 39.6 12.2 38.2L7.5 39.9L9.8 35.1C7.9 32.4 7 28.8 7 24.4V15C7 8.4 10.2 3 14.5 3Z"/>
+          <path fill="none" stroke="#0068ff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round" d="M10.4 16.4H17.8L10.4 28.0H18.0"/>
+          <circle cx="24.5" cy="24.3" r="3.1" fill="none" stroke="#0068ff" stroke-width="2.6"/>
+          <path fill="none" stroke="#0068ff" stroke-width="2.6" stroke-linecap="round" d="M27.6 21.2V28.0"/>
+          <path fill="none" stroke="#0068ff" stroke-width="2.7" stroke-linecap="round" d="M31.4 15.8V28.0"/>
+          <circle cx="38.1" cy="24.3" r="3.1" fill="none" stroke="#0068ff" stroke-width="2.6"/>
         </svg>
         <span>Zalo</span>
-        <span class="keycap" aria-hidden="true">⌘2</span>
+        <span class="keycap" aria-hidden="true">⌘3</span>
         <span id="badge-zalo" class="badge" hidden></span>
         <span id="offline-zalo" class="offline-dot" hidden aria-hidden="true"></span>
       </button>
     </nav>
 
     <div class="actions" data-drag="true">
+      <button
+        id="btn-zalo-rail"
+        class="tool-btn"
+        type="button"
+        hidden
+        aria-label="Ẩn / Hiện thanh điều hướng Zalo (⌘\)"
+        title="Ẩn / Hiện thanh điều hướng Zalo (⌘\)"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+          <line x1="9" y1="4" x2="9" y2="20"/>
+        </svg>
+      </button>
+
       <button
         id="btn-info-panel"
         class="tool-btn"
@@ -400,16 +441,20 @@
       }
 
       const topbar = document.getElementById('topbar');
+      const btnUnified = document.getElementById('btn-unified');
       const btnMessenger = document.getElementById('btn-messenger');
       const btnZalo = document.getElementById('btn-zalo');
+      const badgeUnified = document.getElementById('badge-unified');
       const badgeMessenger = document.getElementById('badge-messenger');
       const badgeZalo = document.getElementById('badge-zalo');
       const offlineMessenger = document.getElementById('offline-messenger');
       const offlineZalo = document.getElementById('offline-zalo');
+      const btnZaloRail = document.getElementById('btn-zalo-rail');
       const btnInfoPanel = document.getElementById('btn-info-panel');
       const btnReload = document.getElementById('btn-reload');
       const btnLogout = document.getElementById('btn-logout');
 
+      let activeTab = 'messenger';
       let activeService = 'messenger';
 
       function isInteractiveTarget(el) {
@@ -445,37 +490,45 @@
         }
       }
 
-      function applyActiveServiceUi(svc) {
-        activeService = svc;
-        const isMsg = activeService === 'messenger';
-        btnMessenger.setAttribute('aria-pressed', isMsg ? 'true' : 'false');
-        btnZalo.setAttribute('aria-pressed', isMsg ? 'false' : 'true');
-        const logoutLabel = isMsg ? 'Đăng xuất Messenger' : 'Đăng xuất Zalo';
+      function applyActiveTabUi(tab, svc) {
+        activeTab = tab;
+        if (svc === 'messenger' || svc === 'zalo') {
+          activeService = svc;
+        } else if (tab === 'messenger' || tab === 'zalo') {
+          activeService = tab;
+        }
+        btnUnified.setAttribute('aria-pressed', activeTab === 'unified' ? 'true' : 'false');
+        btnMessenger.setAttribute('aria-pressed', activeTab === 'messenger' ? 'true' : 'false');
+        btnZalo.setAttribute('aria-pressed', activeTab === 'zalo' ? 'true' : 'false');
+
+        const svcLabel = activeService === 'messenger' ? 'Messenger' : 'Zalo';
+        const logoutLabel = `Đăng xuất ${svcLabel}`;
         btnLogout.setAttribute('aria-label', logoutLabel);
         btnLogout.title = logoutLabel;
+        btnZaloRail.hidden = activeTab !== 'zalo';
       }
 
-      function requestSwitchService(svc) {
-        if (activeService !== svc) {
-          applyActiveServiceUi(svc);
+      function requestSwitchTab(tab) {
+        if (activeTab !== tab) {
+          applyActiveTabUi(tab, tab === 'unified' ? activeService : tab);
         }
-        sendIpc({ action: 'switch_service', service: svc });
+        sendIpc({ action: 'switch_tab', tab });
       }
 
-      function bindInstantTabButton(btn, svc) {
+      function bindInstantTabButton(btn, tab) {
         let lastPointerDownTs = 0;
 
         btn.addEventListener('pointerdown', (event) => {
           if (event.button !== 0) return;
           lastPointerDownTs = performance.now();
-          requestSwitchService(svc);
+          requestSwitchTab(tab);
         });
 
         btn.addEventListener('keydown', (event) => {
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             lastPointerDownTs = 0;
-            requestSwitchService(svc);
+            requestSwitchTab(tab);
           }
         });
 
@@ -484,12 +537,17 @@
           if (event.detail !== 0 && performance.now() - lastPointerDownTs < 600) {
             return;
           }
-          requestSwitchService(svc);
+          requestSwitchTab(tab);
         });
       }
 
+      bindInstantTabButton(btnUnified, 'unified');
       bindInstantTabButton(btnMessenger, 'messenger');
       bindInstantTabButton(btnZalo, 'zalo');
+
+      btnZaloRail.addEventListener('click', () => {
+        sendIpc({ action: 'toggle_zalo_rail', service: 'zalo' });
+      });
 
       btnInfoPanel.addEventListener('click', () => {
         sendIpc({ action: 'toggle_info_panel', service: activeService });
@@ -505,23 +563,40 @@
 
       window.__chathubUpdateState = (state) => {
         if (!state || typeof state !== 'object') return;
-        if (state.active === 'messenger' || state.active === 'zalo') {
-          applyActiveServiceUi(state.active);
-        } else {
-          applyActiveServiceUi(activeService);
-        }
+        const nextTab =
+          state.activeTab === 'unified' ||
+          state.activeTab === 'messenger' ||
+          state.activeTab === 'zalo'
+            ? state.activeTab
+            : activeTab;
+        const nextSvc =
+          state.activeService === 'messenger' || state.activeService === 'zalo'
+            ? state.activeService
+            : activeService;
+        applyActiveTabUi(nextTab, nextSvc);
 
-        applyBadge(badgeMessenger, state.messengerUnread);
-        applyBadge(badgeZalo, state.zaloUnread);
-        btnMessenger.classList.toggle('has-badge', (Number(state.messengerUnread) || 0) > 0);
-        btnZalo.classList.toggle('has-badge', (Number(state.zaloUnread) || 0) > 0);
+        const msgUnread = Number(state.messengerUnread) || 0;
+        const zaloUnread = Number(state.zaloUnread) || 0;
+        const totalUnread = msgUnread + zaloUnread;
 
-        const msgName = state.messengerUnread > 0
-          ? `Messenger (${formatBadge(state.messengerUnread)} chưa đọc, ⌘1)`
-          : 'Messenger (⌘1)';
-        const zaloName = state.zaloUnread > 0
-          ? `Zalo (${formatBadge(state.zaloUnread)} chưa đọc, ⌘2)`
-          : 'Zalo (⌘2)';
+        applyBadge(badgeUnified, totalUnread);
+        applyBadge(badgeMessenger, msgUnread);
+        applyBadge(badgeZalo, zaloUnread);
+        btnUnified.classList.toggle('has-badge', totalUnread > 0);
+        btnMessenger.classList.toggle('has-badge', msgUnread > 0);
+        btnZalo.classList.toggle('has-badge', zaloUnread > 0);
+
+        const unifiedName = totalUnread > 0
+          ? `Tất cả (${formatBadge(totalUnread)} chưa đọc, ⌘1)`
+          : 'Tất cả — Messenger & Zalo (⌘1)';
+        const msgName = msgUnread > 0
+          ? `Messenger (${formatBadge(msgUnread)} chưa đọc, ⌘2)`
+          : 'Messenger (⌘2)';
+        const zaloName = zaloUnread > 0
+          ? `Zalo (${formatBadge(zaloUnread)} chưa đọc, ⌘3)`
+          : 'Zalo (⌘3)';
+        btnUnified.setAttribute('aria-label', unifiedName);
+        btnUnified.title = unifiedName;
         btnMessenger.setAttribute('aria-label', msgName);
         btnMessenger.title = msgName;
         btnZalo.setAttribute('aria-label', zaloName);
