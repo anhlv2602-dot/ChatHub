@@ -1,0 +1,29 @@
+[package]
+name = "messenger-mac-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight native macOS WebView wrapper for Facebook Messenger in Rust"
+
+[[bin]]
+name = "Messenger"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+tray-icon = "0.28"
+rfd = "0.15"
+url = "2.5"
+open = "5.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+png = "0.18"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
