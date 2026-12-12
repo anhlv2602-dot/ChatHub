@@ -343,6 +343,13 @@ mod macos {
         let mtm = MainThreadMarker::new()?;
         let wk = webview.webview();
 
+        // Disable hidden Force-Touch link-preview preloads and accidental two-finger swipe
+        // back/forward snapshots to keep heavy chat scrolling crisp and low-memory.
+        unsafe {
+            wk.setAllowsLinkPreview(false);
+            wk.setAllowsBackForwardNavigationGestures(false);
+        }
+
         let nav_delegate = unsafe {
             let original = wk.navigationDelegate();
             if let Some(inner) = original {

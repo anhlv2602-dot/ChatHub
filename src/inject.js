@@ -82,6 +82,87 @@
     return;
   }
 
+  // Document-start media pipeline optimization:
+  // 1) Force async off-main-thread bitmap decoding on every <img> before src assignment.
+  // 2) Default <video> to preload="metadata" and auto-pause off-screen videos/GIFs via
+  //    IntersectionObserver (never touching active WebRTC srcObject call streams).
+  const offscreenVideoObserver =
+    typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(
+          (entries) => {
+            for (let i = 0; i < entries.length; i += 1) {
+              const entry = entries[i];
+              const video = entry.target;
+              if (!(video instanceof HTMLVideoElement)) continue;
+              if (video.srcObject) continue;
+              if (
+                document.pictureInPictureElement === video ||
+                video.webkitPresentationMode === 'picture-in-picture'
+              ) {
+                continue;
+              }
+              if (!entry.isIntersecting) {
+                if (!video.paused) {
+                  video.dataset.chathubAutoPaused = video.loop && video.muted ? 'gif' : 'video';
+                  try {
+                    video.pause();
+                  } catch {}
+                }
+              } else if (
+                video.dataset.chathubAutoPaused === 'gif' &&
+                video.loop &&
+                video.muted
+              ) {
+                delete video.dataset.chathubAutoPaused;
+                try {
+                  const p = video.play();
+                  if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch {}
+              }
+            }
+          },
+          { rootMargin: '200px 0px' }
+        )
+      : null;
+
+  function installMediaOptimizations() {
+    const origCreateElement = Document.prototype.createElement;
+    if (!origCreateElement || origCreateElement.__chathubPatched) return;
+
+    function patchedCreateElement(tagName, options) {
+      const el = origCreateElement.apply(this, arguments);
+      if (typeof tagName === 'string') {
+        const lower = tagName.toLowerCase();
+        if (lower === 'img') {
+          try {
+            el.decoding = 'async';
+          } catch {}
+        } else if (lower === 'video') {
+          try {
+            if (!el.getAttribute('preload')) {
+              el.preload = 'metadata';
+            }
+            if (offscreenVideoObserver) {
+              requestAnimationFrame(() => {
+                if (el.isConnected && !el.srcObject) {
+                  offscreenVideoObserver.observe(el);
+                }
+              });
+            }
+          } catch {}
+        }
+      }
+      return el;
+    }
+
+    patchedCreateElement.__chathubPatched = true;
+    try {
+      Document.prototype.createElement = patchedCreateElement;
+    } catch {}
+  }
+
+  installMediaOptimizations();
+
   function isChatPath(pathname) {
     return CHAT_PATH_RE.test(pathname || '');
   }
@@ -239,6 +320,13 @@
         color: #f2f3f5 !important;
       }
 
+      /* Lightweight style containment on message rows — avoids layout/size containment so
+         we never create per-row stacking contexts (hover menus / reaction pickers stay unclipped)
+         and never distort virtualized scroll heights. */
+      div[role="grid"] div[role="row"] {
+        contain: style;
+      }
+
       /* Crisp native macOS 1px hairline dividers between edge-to-edge Messenger panes */
       .chathub-pane-divider {
         border-left: 1px solid rgba(0, 0, 0, 0.08) !important;
@@ -376,6 +464,8 @@
     if (!isChatPath(window.location.pathname)) {
       patchedMainEl = null;
       patchedSidebarEl = null;
+      cachedFlattenedCardEl = null;
+      syncStructuralObservers();
       return;
     }
 
@@ -693,7 +783,8 @@
 
       patchedMainEl = mainEl;
       patchedViewportKey = `${vw}x${vh}`;
-      flattenChatPaneCards();
+      syncStructuralObservers();
+      flattenChatPaneCards(true);
     }
   }
 
@@ -748,8 +839,14 @@
     );
   }
 
-  function flattenChatPaneCards() {
-    if (!isChatPath(window.location.pathname)) return false;
+  let cachedFlattenedCardEl = null;
+  let cachedFlattenedViewportKey = '';
+
+  function flattenChatPaneCards(forceScan) {
+    if (!isChatPath(window.location.pathname)) {
+      cachedFlattenedCardEl = null;
+      return false;
+    }
     const mainEl =
       (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
       document.querySelector('div[role="main"]');
@@ -757,6 +854,23 @@
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const viewportKey = `${vw}x${vh}`;
+
+    // O(1) steady-state fast path: skip BFS when the active chat card is already flattened.
+    if (
+      !forceScan &&
+      cachedFlattenedCardEl &&
+      cachedFlattenedCardEl.isConnected &&
+      cachedFlattenedViewportKey === viewportKey &&
+      (cachedFlattenedCardEl.style.getPropertyValue('border-radius') === '0px' ||
+        cachedFlattenedCardEl.style.getPropertyValue('box-shadow') === 'none')
+    ) {
+      const cr = cachedFlattenedCardEl.getBoundingClientRect();
+      if (cr.top <= 2 && cr.bottom >= vh - 2 && cr.width >= 220) {
+        return true;
+      }
+    }
+
     const minCardWidth = 220;
 
     // FastDOM Read Phase: inspect only full-height outer pane wrappers above the message grid.
@@ -770,6 +884,7 @@
     let visited = 0;
     const maxVisited = 96;
     let foundFloatingCard = false;
+    let primaryCardEl = null;
 
     while (head < queue.length && visited < maxVisited) {
       const { el, depth } = queue[head];
@@ -801,6 +916,9 @@
         if (rounded || shadowed || hasOuterGap) {
           if (rounded || shadowed) {
             foundFloatingCard = true;
+            if (!primaryCardEl && rect.width >= mainEl.offsetWidth * 0.5) {
+              primaryCardEl = el;
+            }
           }
           // Strip outer margins/insets on the card itself, preserving its internal content padding.
           const marginProps = [
@@ -867,6 +985,10 @@
     if (ops.length > 0) {
       flushStyleOps(ops);
     }
+    if (primaryCardEl) {
+      cachedFlattenedCardEl = primaryCardEl;
+      cachedFlattenedViewportKey = viewportKey;
+    }
 
     const mainRect = mainEl.getBoundingClientRect();
     if (mainRect.left >= 180) {
@@ -880,17 +1002,18 @@
 
   let cardFlattenTimer = null;
 
-  function scheduleCardFlatten(delayMs, followUpDelays) {
+  function scheduleCardFlatten(delayMs, followUpDelays, forceScan) {
     if (cardFlattenTimer) {
       clearTimeout(cardFlattenTimer);
     }
     const remaining = Array.isArray(followUpDelays) ? followUpDelays.slice() : [];
     cardFlattenTimer = setTimeout(() => {
       cardFlattenTimer = null;
-      flattenChatPaneCards();
-      if (remaining.length > 0) {
+      const settled = flattenChatPaneCards(Boolean(forceScan));
+      // Early-exit: stop follow-up retries as soon as the card is confirmed flat.
+      if (!settled && remaining.length > 0) {
         const nextDelay = remaining.shift();
-        scheduleCardFlatten(nextDelay, remaining);
+        scheduleCardFlatten(nextDelay, remaining, false);
       }
     }, delayMs);
   }
@@ -1154,7 +1277,7 @@
       panel.appendChild(btn);
     }
     panel.classList.add('chathub-pane-divider');
-    flattenChatPaneCards();
+    flattenChatPaneCards(true);
     return true;
   }
 
@@ -1526,17 +1649,27 @@
     lastKnownPathname = nextPathname;
     const stayedInChat = isChatPath(prevPathname) && isChatPath(nextPathname);
     if (stayedInChat) {
+      // Yield the critical first 220ms of main-thread time to React + E2EE IndexedDB message hydration.
+      const crossedE2ee =
+        /\/e2ee(\/|$)/i.test(prevPathname || '') !== /\/e2ee(\/|$)/i.test(nextPathname || '');
       scheduleSync(false);
-      scheduleCardFlatten(60, [220, 550]);
-      scheduleInfoPanelSync(160, [340, 650]);
-      scheduleUnreadSync(600);
+      scheduleCardFlatten(220, [520], crossedE2ee);
+      const panelWasOpen = Boolean(cachedInfoPanelEl && cachedInfoPanelEl.isConnected);
+      if (panelWasOpen) {
+        scheduleInfoPanelSync(260, [600]);
+      } else {
+        scheduleInfoPanelSync(320);
+      }
+      scheduleUnreadSync(700);
     } else {
       cachedInfoPanelEl = null;
+      cachedFlattenedCardEl = null;
       cachedThreadListRoot = null;
+      rearmBodyObserver();
       scheduleSync(true);
-      scheduleCardFlatten(140, [420, 900]);
-      scheduleInfoPanelSync(200, [450, 900]);
-      scheduleUnreadSync(600);
+      scheduleCardFlatten(220, [550, 1000], true);
+      scheduleInfoPanelSync(240, [550, 1000]);
+      scheduleUnreadSync(700);
     }
   }
 
@@ -1646,16 +1779,16 @@
     'resize',
     () => {
       scheduleSync(false, 120);
-      scheduleCardFlatten(180);
+      scheduleCardFlatten(180, null, true);
       scheduleInfoPanelSync(160);
     },
     { passive: true }
   );
   window.addEventListener('load', () => {
     syncAll(true);
-    scheduleCardFlatten(180, [500, 1200]);
-    scheduleInfoPanelSync(180, [450, 900]);
-    scheduleUnreadSync(400);
+    scheduleCardFlatten(220, [600, 1300], true);
+    scheduleInfoPanelSync(220, [550, 1000]);
+    scheduleUnreadSync(500);
     updateOnlineStatusUi();
   });
   window.addEventListener('online', updateOnlineStatusUi);
@@ -1663,13 +1796,81 @@
 
   syncLockStyle();
 
-  function attachBodyObserver() {
-    if (!document.body) return;
-    const bodyObserver = new MutationObserver((mutations) => {
-      if (isNoiseMutation(mutations)) return;
-      scheduleSync(false);
-    });
+  // Structural observer lifecycle:
+  // While bootstrapping or off-chat, observe document.body (subtree: true) to catch initial mount.
+  // Once patchedMainEl is mounted & healthy on a chat page, DISCONNECT the global subtree observer
+  // so loading/scrolling thousands of messages inside div[role="main"] allocates ZERO WebKit C++
+  // MutationRecord objects — instead only observe patchedMainEl.parentElement with subtree: false.
+  let bodyObserver = null;
+  let bodyObserverActive = false;
+  let mainParentObserver = null;
+  let observedMainParent = null;
+
+  function rearmBodyObserver() {
+    if (!document.body || bodyObserverActive) return;
+    if (!bodyObserver) {
+      bodyObserver = new MutationObserver((mutations) => {
+        if (debounceTimer || rafPending) return;
+        if (isNoiseMutation(mutations)) return;
+        scheduleSync(false);
+      });
+    }
     bodyObserver.observe(document.body, { childList: true, subtree: true });
+    bodyObserverActive = true;
+  }
+
+  function disarmBodyObserver() {
+    if (bodyObserver && bodyObserverActive) {
+      bodyObserver.disconnect();
+      bodyObserverActive = false;
+    }
+  }
+
+  function syncStructuralObservers() {
+    if (
+      isChatPath(window.location.pathname) &&
+      isLayoutHealthy() &&
+      patchedMainEl &&
+      patchedMainEl.isConnected &&
+      patchedMainEl.parentElement
+    ) {
+      disarmBodyObserver();
+      const parent = patchedMainEl.parentElement;
+      if (observedMainParent !== parent) {
+        if (mainParentObserver) {
+          mainParentObserver.disconnect();
+        }
+        observedMainParent = parent;
+        mainParentObserver = new MutationObserver(() => {
+          if (!patchedMainEl || !patchedMainEl.isConnected || !isLayoutHealthy()) {
+            cachedFlattenedCardEl = null;
+            rearmBodyObserver();
+            scheduleSync(false);
+          }
+        });
+        // Observe the short ancestor chain up to document.body with subtree: false (~4-6 shell nodes):
+        // catches ancestor unmounts/breakpoint swaps while still allocating ZERO MutationRecords
+        // when thousands of messages load or scroll inside div[role="main"].
+        let cur = parent;
+        let depth = 0;
+        while (cur && cur !== document.documentElement && depth < 10) {
+          mainParentObserver.observe(cur, { childList: true, subtree: false });
+          if (cur === document.body) break;
+          cur = cur.parentElement;
+          depth += 1;
+        }
+      }
+    } else {
+      if (mainParentObserver) {
+        mainParentObserver.disconnect();
+        observedMainParent = null;
+      }
+      rearmBodyObserver();
+    }
+  }
+
+  function attachBodyObserver() {
+    syncStructuralObservers();
   }
 
   if (document.readyState === 'loading') {
@@ -1677,8 +1878,8 @@
       'DOMContentLoaded',
       () => {
         syncAll(true);
-        scheduleCardFlatten(200, [600, 1400]);
-        scheduleInfoPanelSync(200, [500, 1000]);
+        scheduleCardFlatten(240, [650, 1400], true);
+        scheduleInfoPanelSync(240, [550, 1000]);
         scheduleUnreadSync(500);
         updateOnlineStatusUi();
         attachBodyObserver();
@@ -1687,8 +1888,8 @@
     );
   } else {
     syncAll(true);
-    scheduleCardFlatten(200, [600, 1400]);
-    scheduleInfoPanelSync(200, [500, 1000]);
+    scheduleCardFlatten(240, [650, 1400], true);
+    scheduleInfoPanelSync(240, [550, 1000]);
     scheduleUnreadSync(500);
     updateOnlineStatusUi();
     attachBodyObserver();

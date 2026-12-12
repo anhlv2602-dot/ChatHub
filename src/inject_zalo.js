@@ -60,6 +60,86 @@
     return;
   }
 
+  // Document-start media pipeline optimization:
+  // 1) Decode images off the main thread before src assignment (`decoding="async"`).
+  // 2) Default <video> to `preload="metadata"` and pause off-screen non-WebRTC videos/GIFs.
+  const offscreenVideoObserver =
+    typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(
+          (entries) => {
+            for (let i = 0; i < entries.length; i += 1) {
+              const entry = entries[i];
+              const video = entry.target;
+              if (!(video instanceof HTMLVideoElement)) continue;
+              if (video.srcObject) continue;
+              if (
+                document.pictureInPictureElement === video ||
+                video.webkitPresentationMode === 'picture-in-picture'
+              ) {
+                continue;
+              }
+              if (!entry.isIntersecting) {
+                if (!video.paused) {
+                  video.dataset.chathubAutoPaused = video.loop && video.muted ? 'gif' : 'video';
+                  try {
+                    video.pause();
+                  } catch {}
+                }
+              } else if (
+                video.dataset.chathubAutoPaused === 'gif' &&
+                video.loop &&
+                video.muted
+              ) {
+                delete video.dataset.chathubAutoPaused;
+                try {
+                  const p = video.play();
+                  if (p && typeof p.catch === 'function') p.catch(() => {});
+                } catch {}
+              }
+            }
+          },
+          { rootMargin: '200px 0px' }
+        )
+      : null;
+
+  function installMediaOptimizations() {
+    const origCreateElement = Document.prototype.createElement;
+    if (!origCreateElement || origCreateElement.__chathubPatched) return;
+
+    function patchedCreateElement(tagName, options) {
+      const el = origCreateElement.apply(this, arguments);
+      if (typeof tagName === 'string') {
+        const lower = tagName.toLowerCase();
+        if (lower === 'img') {
+          try {
+            el.decoding = 'async';
+          } catch {}
+        } else if (lower === 'video') {
+          try {
+            if (!el.getAttribute('preload')) {
+              el.preload = 'metadata';
+            }
+            if (offscreenVideoObserver) {
+              requestAnimationFrame(() => {
+                if (el.isConnected && !el.srcObject) {
+                  offscreenVideoObserver.observe(el);
+                }
+              });
+            }
+          } catch {}
+        }
+      }
+      return el;
+    }
+
+    patchedCreateElement.__chathubPatched = true;
+    try {
+      Document.prototype.createElement = patchedCreateElement;
+    } catch {}
+  }
+
+  installMediaOptimizations();
+
   // Keep Zalo Web's heartbeat active when the user switches to Messenger or hides the
   // window, preventing false "không sử dụng Zalo quá lâu" session locks.
   try {
@@ -86,7 +166,7 @@
 
   const ZALO_MODAL_SELECTOR =
     '.zl-modal, .z-modal, [role="dialog"], [role="alertdialog"], [class*="modal" i], [class*="dialog" i], [class*="overlay" i], [class*="popup" i], [class*="backdrop" i]';
-  const ZALO_MODAL_HINT_RE = /modal|dialog|overlay|popup|backdrop|activate/i;
+  const ZALO_MODAL_HINT_RE = /modal|dialog|overlay|popup|backdrop|activate|portal/i;
 
   function textMatchesSessionLockModal(txt) {
     return (
@@ -185,6 +265,10 @@
       body {
         overflow: hidden !important;
         scrollbar-width: none !important;
+      }
+      .chat-item,
+      [id^="bb_msg_id_"] {
+        contain: style;
       }
       div,
       main,
@@ -382,8 +466,10 @@
     });
   }
 
-  let bodyObserverAttached = false;
+  let modalObserver = null;
+  const observedModalHosts = new WeakSet();
   let activateDebounceTimer = null;
+  const pendingModalContainers = new Set();
 
   function nodeMayBeModal(node) {
     if (!(node instanceof Element)) return false;
@@ -424,22 +510,61 @@
     return found;
   }
 
+  function isPortalOrModalContainer(el) {
+    if (!(el instanceof Element)) return false;
+    const role = el.getAttribute('role') || '';
+    if (role === 'dialog' || role === 'alertdialog') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const id = el.id || '';
+    return ZALO_MODAL_HINT_RE.test(cls) || ZALO_MODAL_HINT_RE.test(id);
+  }
+
+  function observeModalHost(hostEl) {
+    if (!hostEl || !modalObserver || observedModalHosts.has(hostEl)) return;
+    observedModalHosts.add(hostEl);
+    // Shallow childList observation ONLY (subtree: false) -> ZERO WebKit C++ MutationRecord
+    // allocations when loading or scrolling thousands of Zalo chat messages.
+    modalObserver.observe(hostEl, { childList: true, subtree: false });
+  }
+
+  function observeModalHostAndPortals(hostEl) {
+    if (!hostEl) return;
+    observeModalHost(hostEl);
+    const children = hostEl.children;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (isPortalOrModalContainer(child)) {
+        observeModalHost(child);
+      }
+    }
+  }
+
   function observeActivateModal() {
-    if (bodyObserverAttached || !document.body) return;
-    bodyObserverAttached = true;
-    const pendingContainers = new Set();
-    const observer = new MutationObserver((mutations) => {
-      if (!isTabActiveInApp) return;
-      if (!collectModalCandidates(mutations, pendingContainers)) return;
-      if (activateDebounceTimer) return;
-      activateDebounceTimer = setTimeout(() => {
-        activateDebounceTimer = null;
-        const snapshot = Array.from(pendingContainers);
-        pendingContainers.clear();
-        tryAutoActivateZalo(false, snapshot);
-      }, 200);
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
+    if (!document.body) return;
+    if (!modalObserver) {
+      modalObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (!m.addedNodes) continue;
+          for (const node of m.addedNodes) {
+            if (isPortalOrModalContainer(node)) {
+              observeModalHost(node);
+            }
+          }
+        }
+        if (!isTabActiveInApp) return;
+        if (!collectModalCandidates(mutations, pendingModalContainers)) return;
+        if (activateDebounceTimer) return;
+        activateDebounceTimer = setTimeout(() => {
+          activateDebounceTimer = null;
+          const snapshot = Array.from(pendingModalContainers);
+          pendingModalContainers.clear();
+          tryAutoActivateZalo(false, snapshot);
+        }, 200);
+      });
+    }
+    observeModalHostAndPortals(document.body);
+    observeModalHostAndPortals(document.getElementById('app'));
+    observeModalHostAndPortals(document.getElementById('root'));
   }
 
   function scheduleUnreadPoll() {
