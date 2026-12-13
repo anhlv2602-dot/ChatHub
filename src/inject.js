@@ -1356,6 +1356,9 @@
   let observedThreadListRoot = null;
   let threadListObserver = null;
   let lastSentUnreadCount = -1;
+  let threadListUnreadDirty = true;
+  let lastPriority2UnreadScanTs = 0;
+  const UNREAD_PRIORITY2_SAFETY_MS = 16000;
 
   function markUserActivity() {
     lastUserActivityTs = performance.now();
@@ -1371,7 +1374,9 @@
       threadListObserver.disconnect();
     }
     observedThreadListRoot = rootEl;
+    threadListUnreadDirty = true;
     threadListObserver = new MutationObserver(() => {
+      threadListUnreadDirty = true;
       scheduleUnreadSync(800);
       if (unifiedModeActive) {
         scheduleUnifiedScrape(220);
@@ -1422,9 +1427,9 @@
   // Priority 1: Check if Messenger left-rail "Chats / Đoạn chat" icon exposes a numeric unread badge.
   function readNavRailChatsBadge() {
     if (cachedChatsRailEl && cachedChatsRailEl.isConnected) {
-      const cachedCount = parseChatsControlBadge(cachedChatsRailEl);
-      if (cachedCount !== null) return cachedCount;
+      return parseChatsControlBadge(cachedChatsRailEl);
     }
+    cachedChatsRailEl = null;
 
     const directCandidates = document.querySelectorAll(
       'a[href="/messages/"], a[href^="/messages/?"], [role="tab"]'
@@ -1529,10 +1534,24 @@
     // Priority 1: Authoritative numeric badge on Messenger's left Chats nav rail (includes off-screen threads)
     const navBadge = readNavRailChatsBadge();
     if (navBadge !== null) {
+      threadListUnreadDirty = false;
       return navBadge;
     }
 
-    // Priority 2: Fallback DOM scan scoped to the cached left thread-list container
+    // Priority 2: Fallback DOM scan scoped to the cached left thread-list container.
+    // Skip redundant 40-row blue-dot scans on 4s idle ticks when threadListObserver saw zero DOM changes
+    // (keeping a 16s safety-net fallback for attribute-only read/unread transitions).
+    const nowTs = performance.now();
+    if (
+      observedThreadListRoot &&
+      observedThreadListRoot.isConnected &&
+      !threadListUnreadDirty &&
+      lastSentUnreadCount >= 0 &&
+      nowTs - lastPriority2UnreadScanTs < UNREAD_PRIORITY2_SAFETY_MS
+    ) {
+      return lastSentUnreadCount;
+    }
+
     const mainEl =
       (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
       document.querySelector('div[role="main"]');
@@ -1542,6 +1561,8 @@
       return null;
     }
     const isSplit = mainLeft >= 180;
+    threadListUnreadDirty = false;
+    lastPriority2UnreadScanTs = nowTs;
 
     let links = null;
     if (cachedThreadListRoot && cachedThreadListRoot.isConnected) {
@@ -1699,6 +1720,7 @@
       } else {
         scheduleInfoPanelSync(320);
       }
+      threadListUnreadDirty = true;
       scheduleUnreadSync(700);
       if (unifiedModeActive) {
         scheduleUnifiedScrape(320);
@@ -1708,6 +1730,7 @@
       cachedInfoPanelEl = null;
       cachedFlattenedCardEl = null;
       cachedThreadListRoot = null;
+      threadListUnreadDirty = true;
       rearmBodyObserver();
       scheduleSync(true);
       scheduleCardFlatten(220, [550, 1000], true);
@@ -2297,10 +2320,12 @@
     }
   }
 
-  function pushMessengerUnifiedSnapshot(force) {
+  let unifiedScrapeBypassQuiet = false;
+
+  function pushMessengerUnifiedSnapshot(force, bypassQuiet) {
     if (!unifiedModeActive) return;
     const elapsed = performance.now() - lastUserActivityTs;
-    if (!force && lastUserActivityTs > 0 && elapsed < USER_QUIET_WINDOW_MS) {
+    if (!force && !bypassQuiet && lastUserActivityTs > 0 && elapsed < USER_QUIET_WINDOW_MS) {
       scheduleUnifiedScrape(Math.ceil(USER_QUIET_WINDOW_MS - elapsed) + 60);
       return;
     }
@@ -2316,11 +2341,17 @@
     });
   }
 
-  function scheduleUnifiedScrape(delayMs) {
-    if (!unifiedModeActive || unifiedScrapeTimer) return;
+  function scheduleUnifiedScrape(delayMs, bypassQuiet) {
+    if (!unifiedModeActive) return;
+    if (bypassQuiet) {
+      unifiedScrapeBypassQuiet = true;
+    }
+    if (unifiedScrapeTimer) return;
     unifiedScrapeTimer = setTimeout(() => {
       unifiedScrapeTimer = null;
-      pushMessengerUnifiedSnapshot(false);
+      const shouldBypass = unifiedScrapeBypassQuiet;
+      unifiedScrapeBypassQuiet = false;
+      pushMessengerUnifiedSnapshot(false, shouldBypass);
     }, delayMs);
   }
 
@@ -2334,6 +2365,7 @@
   }
 
   function stopUnifiedPolling() {
+    unifiedScrapeBypassQuiet = false;
     if (unifiedScrapeTimer) {
       clearTimeout(unifiedScrapeTimer);
       unifiedScrapeTimer = null;
@@ -2360,7 +2392,15 @@
 
   document.addEventListener(
     'click',
-    () => {
+    (event) => {
+      if (
+        cachedThreadListRoot &&
+        cachedThreadListRoot.isConnected &&
+        event.target instanceof Node &&
+        cachedThreadListRoot.contains(event.target)
+      ) {
+        threadListUnreadDirty = true;
+      }
       if (unifiedModeActive) scheduleOverlayYieldCheck([25, 110, 260, 550]);
     },
     { capture: true, passive: true }
@@ -2393,7 +2433,7 @@
       if (event.key === 'Escape') {
         scheduleOverlayYieldCheck([60, 220]);
       } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-        scheduleUnifiedScrape(350);
+        scheduleUnifiedScrape(380, true);
       }
     },
     { capture: true, passive: true }
@@ -2513,7 +2553,13 @@
   scheduleUnreadPoll();
 
   window.addEventListener('popstate', () => {
+    threadListUnreadDirty = true;
     onSpaRouteUpdated(lastKnownPathname);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      threadListUnreadDirty = true;
+    }
   });
   window.addEventListener(
     'resize',

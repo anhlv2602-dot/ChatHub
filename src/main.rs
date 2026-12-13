@@ -55,6 +55,7 @@ const DEFAULT_SIDEBAR_WIDTH: u32 = 373;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const WARMUP_DELAY: Duration = Duration::from_millis(1800);
 const TOOLTIP_RESET_DELAY: Duration = Duration::from_secs(6);
+const VISIBILITY_SYNC_DELAY: Duration = Duration::from_millis(350);
 const MAX_TRACKED_DOWNLOAD_ENTRIES: usize = 128;
 const MAX_CRASH_RELOADS_PER_WINDOW: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(30);
@@ -298,17 +299,40 @@ fn compute_layout_rects(window: &Window) -> (Rect, Rect) {
     compute_layout_rects_for_size(size)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SidebarLayoutMetrics {
+    base_width: u32,
+    effective_width: u32,
+    zoom_level: f64,
+}
+
+fn compute_sidebar_metrics(
+    messenger_sidebar_width: Option<u32>,
+    zoom_level: f64,
+) -> SidebarLayoutMetrics {
+    let base_width = messenger_sidebar_width.unwrap_or(DEFAULT_SIDEBAR_WIDTH);
+    SidebarLayoutMetrics {
+        base_width,
+        effective_width: effective_sidebar_width(messenger_sidebar_width, zoom_level),
+        zoom_level,
+    }
+}
+
 fn compute_unified_sidebar_rect_for_size(
     size: LogicalSize<f64>,
-    sidebar_width: u32,
+    metrics: SidebarLayoutMetrics,
 ) -> (Rect, bool) {
     let total_w = size.width.max(1.0);
     let total_h = size.height.max(1.0);
     let topbar_h = TOPBAR_HEIGHT.min(total_h);
     let content_h = (total_h - topbar_h).max(1.0);
-    let can_show = total_w >= (sidebar_width + 360) as f64;
-    // +1px so unified sidebar's 1px border-right lands on exact pixel column [sidebar_width, sidebar_width + 1).
-    let overlay_w = ((sidebar_width + 1) as f64).min(total_w);
+    // Match Zalo's CSS-pixel `(targetSidebarX + 360)` threshold at every zoom level so the
+    // Unified overlay auto-hides before Zalo reverts its sidebar width and never overhangs.
+    let min_total_w = (((metrics.base_width + 360) as f64) * metrics.zoom_level)
+        .max((metrics.effective_width + 360) as f64);
+    let can_show = total_w >= min_total_w;
+    // +1px so unified sidebar's 1px border-right lands on exact pixel column [effective_width, effective_width + 1).
+    let overlay_w = ((metrics.effective_width + 1) as f64).min(total_w);
 
     let rect = Rect {
         position: LogicalPosition::new(0.0, topbar_h).into(),
@@ -317,10 +341,10 @@ fn compute_unified_sidebar_rect_for_size(
     (rect, can_show)
 }
 
-fn compute_unified_sidebar_rect(window: &Window, sidebar_width: u32) -> (Rect, bool) {
+fn compute_unified_sidebar_rect(window: &Window, metrics: SidebarLayoutMetrics) -> (Rect, bool) {
     let scale = window.scale_factor();
     let size: LogicalSize<f64> = window.inner_size().to_logical(scale);
-    compute_unified_sidebar_rect_for_size(size, sidebar_width)
+    compute_unified_sidebar_rect_for_size(size, metrics)
 }
 
 fn is_ipc_origin_allowed(service: ServiceId, action: &str, uri: &str) -> bool {
@@ -698,13 +722,13 @@ fn effective_sidebar_width(messenger_sidebar_width: Option<u32>, zoom_level: f64
 fn should_enable_unified_scrapers(
     window: &Window,
     active_tab: ViewTab,
-    sidebar_width: u32,
+    metrics: SidebarLayoutMetrics,
     active_collapsed: bool,
 ) -> bool {
     if active_tab != ViewTab::Unified || !is_app_window_visible(window) || active_collapsed {
         return false;
     }
-    let (_, can_show) = compute_unified_sidebar_rect(window, sidebar_width);
+    let (_, can_show) = compute_unified_sidebar_rect(window, metrics);
     can_show
 }
 
@@ -712,13 +736,13 @@ fn should_enable_unified_scrapers_for_size(
     window: &Window,
     size: LogicalSize<f64>,
     active_tab: ViewTab,
-    sidebar_width: u32,
+    metrics: SidebarLayoutMetrics,
     active_collapsed: bool,
 ) -> bool {
     if active_tab != ViewTab::Unified || !is_app_window_visible(window) || active_collapsed {
         return false;
     }
-    let (_, can_show) = compute_unified_sidebar_rect_for_size(size, sidebar_width);
+    let (_, can_show) = compute_unified_sidebar_rect_for_size(size, metrics);
     can_show
 }
 
@@ -765,9 +789,9 @@ fn sync_unified_overlay(
     unified: &mut UnifiedOverlayRuntime,
     active_tab: ViewTab,
     active_blocked: bool,
-    sidebar_width: u32,
+    metrics: SidebarLayoutMetrics,
 ) {
-    let (overlay_rect, can_show) = compute_unified_sidebar_rect(window, sidebar_width);
+    let (overlay_rect, can_show) = compute_unified_sidebar_rect(window, metrics);
     sync_unified_overlay_for_rect(unified, overlay_rect, can_show, active_tab, active_blocked);
 }
 
@@ -878,7 +902,7 @@ fn sync_badge_and_tooltip(
 }
 
 fn is_app_window_visible(window: &Window) -> bool {
-    window.is_visible() && !is_nsapp_hidden()
+    window.is_visible() && !window.is_minimized() && !is_nsapp_hidden()
 }
 
 fn sync_tray_toggle_label(window: &Window, tray_toggle_item: &tray_icon::menu::MenuItem) {
@@ -1112,7 +1136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Unified Inbox Overlay Sidebar WebView (added LAST so it sits strictly above Messenger & Zalo in Cocoa z-order).
     let (initial_unified_rect, initial_unified_can_show) =
-        compute_unified_sidebar_rect(&window, DEFAULT_SIDEBAR_WIDTH);
+        compute_unified_sidebar_rect(&window, compute_sidebar_metrics(None, 1.0));
     let initial_unified_visible = active_tab == ViewTab::Unified && initial_unified_can_show;
     let unified_ipc_proxy = proxy.clone();
     let unified_load_proxy = proxy.clone();
@@ -1211,6 +1235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(Instant::now() + WARMUP_DELAY)
         };
     let mut tooltip_reset_deadline: Option<Instant> = None;
+    let mut visibility_sync_deadline: Option<Instant> = None;
     let mut last_focus_refresh: Option<Instant> = None;
     let mut last_topbar_state: Option<TopbarUiState> = None;
     let mut messenger_sidebar_width: Option<u32> = None;
@@ -1262,7 +1287,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         messenger.needs_bounds_sync = true;
                     }
                 }
-                let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                 sync_unified_overlay(
                     &window,
                     &mut unified,
@@ -1306,7 +1331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         messenger.needs_bounds_sync = true;
                     }
                 }
-                let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                 let (overlay_rect, can_show) =
                     compute_unified_sidebar_rect_for_size(logical_size, sidebar_w);
                 sync_unified_overlay_for_rect(
@@ -1343,21 +1368,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } => {
                 sync_tray_toggle_label(&window, &tray_toggle_item);
-                if focused && active_tab == ViewTab::Unified && !is_smoke_test {
-                    let now = Instant::now();
-                    let should_refresh = last_focus_refresh
-                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(1500));
-                    if should_refresh {
-                        last_focus_refresh = Some(now);
-                        let script =
-                            "window.__chathubRefreshUnified && window.__chathubRefreshUnified();";
-                        if !messenger.deferred_load {
-                            let _ = messenger.webview.evaluate_script(script);
-                        }
-                        if !zalo.deferred_load {
-                            let _ = zalo.webview.evaluate_script(script);
+                let sidebar_metrics = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                let scrapers_on = should_enable_unified_scrapers(
+                    &window,
+                    active_tab,
+                    sidebar_metrics,
+                    is_active_service_collapsed(active_service, &messenger, &zalo),
+                );
+                sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                sync_unified_service_scrapers(&mut unified, &messenger, &zalo, scrapers_on, false);
+
+                if focused {
+                    visibility_sync_deadline = None;
+                    if active_tab == ViewTab::Unified && !is_smoke_test {
+                        let now = Instant::now();
+                        let should_refresh = last_focus_refresh.is_none_or(|prev| {
+                            now.duration_since(prev) >= Duration::from_millis(1500)
+                        });
+                        if should_refresh {
+                            last_focus_refresh = Some(now);
+                            let script =
+                                "window.__chathubRefreshUnified && window.__chathubRefreshUnified();";
+                            if !messenger.deferred_load {
+                                let _ = messenger.webview.evaluate_script(script);
+                            }
+                            if !zalo.deferred_load {
+                                let _ = zalo.webview.evaluate_script(script);
+                            }
                         }
                     }
+                } else if !is_smoke_test {
+                    // On macOS, Cmd+H (NSApp.hide) and Cmd+M (miniaturize) complete slightly after
+                    // windowDidResignKey; re-check visibility once after 350ms so hidden/minimized
+                    // windows reliably pause background pollers while side-by-side windows stay live.
+                    visibility_sync_deadline = Some(Instant::now() + VISIBILITY_SYNC_DELAY);
                 }
             }
             Event::Reopen { .. } => {
@@ -1371,7 +1415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = active_rt.webview.focus();
                 tray_toggle_item.set_text("Ẩn ChatHub");
                 sync_zalo_active_state(&window, active_tab, active_service, &zalo);
-                let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                 let scrapers_on = should_enable_unified_scrapers(
                     &window,
                     active_tab,
@@ -1470,8 +1514,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !messenger.deferred_load && !zalo.deferred_load {
                         warmup_deadline = None;
                     }
+                    if prev_tab != active_tab || prev_service != active_service {
+                        unified.aggregator.clear_active_override();
+                    }
 
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
                         &mut unified,
@@ -1589,7 +1636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     unified.aggregator.set_active_selection(service, thread_id);
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
                         &mut unified,
@@ -1658,8 +1705,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !messenger.deferred_load && !zalo.deferred_load {
                         warmup_deadline = None;
                     }
+                    unified.aggregator.clear_active_override();
 
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
                         &mut unified,
@@ -1724,7 +1772,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &mut unified,
                             active_tab,
                             is_active_service_overlay_blocked(active_service, &messenger, &zalo),
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level),
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level),
                         );
                     }
                 }
@@ -1791,7 +1839,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             sync_zalo_sidebar_width(&zalo, messenger_sidebar_width);
                         }
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -1874,10 +1922,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &mut messenger,
                                 &mut zalo,
                             ) {
+                                unified.aggregator.clear_active_override();
                                 sync_zalo_active_state(&window, active_tab, active_service, &zalo);
                             }
                             let sidebar_w =
-                                effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                                compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                             sync_unified_overlay(
                                 &window,
                                 &mut unified,
@@ -1991,10 +2040,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &mut messenger,
                             &mut zalo,
                         ) {
+                            unified.aggregator.clear_active_override();
                             sync_zalo_active_state(&window, active_tab, active_service, &zalo);
                         }
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2105,7 +2155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     unified
                         .aggregator
                         .set_service_status(service, ServiceFeedStatus::Loading);
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
                         &mut unified,
@@ -2171,14 +2221,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             false,
                         );
                         if active_tab == ViewTab::Unified {
-                            let target_rt = match service {
-                                ServiceId::Messenger => &messenger,
-                                ServiceId::Zalo => &zalo,
-                            };
-                            if !target_rt.deferred_load {
-                                let _ = target_rt.webview.evaluate_script(
-                                    "window.__chathubRefreshUnified && window.__chathubRefreshUnified();",
-                                );
+                            if is_app_window_visible(&window) {
+                                let target_rt = match service {
+                                    ServiceId::Messenger => &messenger,
+                                    ServiceId::Zalo => &zalo,
+                                };
+                                if !target_rt.deferred_load {
+                                    let _ = target_rt.webview.evaluate_script(
+                                        "window.__chathubRefreshUnified && window.__chathubRefreshUnified();",
+                                    );
+                                }
                             }
                             sync_unified_sidebar_data(
                                 &mut unified,
@@ -2206,7 +2258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if changed {
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2250,7 +2302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tray_toggle_item.set_text("Ẩn ChatHub");
                     }
                     sync_zalo_active_state(&window, active_tab, active_service, &zalo);
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     let scrapers_on = should_enable_unified_scrapers(
                         &window,
                         active_tab,
@@ -2343,7 +2395,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_title(&format!("ChatHub — {}", active_tab.display_name()));
                         sync_unified_service_scrapers(&mut unified, &messenger, &zalo, false, false);
                     }
-                    let sidebar_w = effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
                         &mut unified,
@@ -2399,8 +2452,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if !messenger.deferred_load && !zalo.deferred_load {
                             warmup_deadline = None;
                         }
+                        unified.aggregator.clear_active_override();
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2450,7 +2504,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if was_offline {
                             let sidebar_w =
-                                effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                                compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                             sync_unified_overlay(
                                 &window,
                                 &mut unified,
@@ -2514,7 +2568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = messenger.webview.zoom(zoom_level);
                         let _ = zalo.webview.zoom(zoom_level);
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2541,7 +2595,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = messenger.webview.zoom(zoom_level);
                         let _ = zalo.webview.zoom(zoom_level);
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2568,7 +2622,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = messenger.webview.zoom(zoom_level);
                         let _ = zalo.webview.zoom(zoom_level);
                         let sidebar_w =
-                            effective_sidebar_width(messenger_sidebar_width, zoom_level);
+                            compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
                             &window,
                             &mut unified,
@@ -2663,10 +2717,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sync_badge_and_tooltip(&tray_icon, &messenger, &zalo);
                 }
             }
+            if let Some(deadline) = visibility_sync_deadline {
+                if now >= deadline {
+                    visibility_sync_deadline = None;
+                    sync_tray_toggle_label(&window, &tray_toggle_item);
+                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    let sidebar_metrics =
+                        compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                    let scrapers_on = should_enable_unified_scrapers(
+                        &window,
+                        active_tab,
+                        sidebar_metrics,
+                        is_active_service_collapsed(active_service, &messenger, &zalo),
+                    );
+                    sync_unified_service_scrapers(
+                        &mut unified,
+                        &messenger,
+                        &zalo,
+                        scrapers_on,
+                        false,
+                    );
+                }
+            }
 
             let next_deadline = compute_next_deadline(
                 compute_next_deadline(save_deadline, warmup_deadline),
-                tooltip_reset_deadline,
+                compute_next_deadline(tooltip_reset_deadline, visibility_sync_deadline),
             );
             if let Some(next_deadline) = next_deadline {
                 *control_flow = ControlFlow::WaitUntil(next_deadline);
@@ -2835,20 +2911,42 @@ mod tests {
 
     #[test]
     fn computes_unified_overlay_visibility_for_logical_sizes() {
-        use super::compute_unified_sidebar_rect_for_size;
+        use super::{compute_sidebar_metrics, compute_unified_sidebar_rect_for_size};
         use tao::dpi::LogicalSize;
 
-        let (_, can_show_wide) =
-            compute_unified_sidebar_rect_for_size(LogicalSize::new(1200.0, 800.0), 373);
-        assert!(can_show_wide);
+        let default_1x = compute_sidebar_metrics(Some(373), 1.0);
+        assert!(
+            compute_unified_sidebar_rect_for_size(LogicalSize::new(1200.0, 800.0), default_1x).1
+        );
+        assert!(
+            compute_unified_sidebar_rect_for_size(LogicalSize::new(733.0, 800.0), default_1x).1
+        );
+        assert!(
+            !compute_unified_sidebar_rect_for_size(LogicalSize::new(732.0, 800.0), default_1x).1
+        );
 
-        let (_, can_show_boundary) =
-            compute_unified_sidebar_rect_for_size(LogicalSize::new(733.0, 800.0), 373);
-        assert!(can_show_boundary);
+        // At 1.5x zoom, Zalo's CSS-pixel breakpoint (373 + 360) maps to 1099.5 logical px.
+        let zoom_1_5x = compute_sidebar_metrics(Some(373), 1.5);
+        assert!(
+            !compute_unified_sidebar_rect_for_size(LogicalSize::new(1050.0, 800.0), zoom_1_5x).1
+        );
+        assert!(
+            compute_unified_sidebar_rect_for_size(LogicalSize::new(1100.0, 800.0), zoom_1_5x).1
+        );
 
-        let (_, can_show_narrow) =
-            compute_unified_sidebar_rect_for_size(LogicalSize::new(732.0, 800.0), 373);
-        assert!(!can_show_narrow);
+        // At 0.8x zoom, preserve at least effective_width + 360 (298 + 360 = 658 logical px).
+        let zoom_0_8x = compute_sidebar_metrics(Some(373), 0.8);
+        assert!(
+            !compute_unified_sidebar_rect_for_size(LogicalSize::new(657.0, 800.0), zoom_0_8x).1
+        );
+        assert!(compute_unified_sidebar_rect_for_size(LogicalSize::new(658.0, 800.0), zoom_0_8x).1);
+
+        // Clamped high zoom (base 500 @ 2.0x -> min_total_w = 1720 logical px).
+        let zoom_2x = compute_sidebar_metrics(Some(500), 2.0);
+        assert!(
+            !compute_unified_sidebar_rect_for_size(LogicalSize::new(1719.0, 900.0), zoom_2x).1
+        );
+        assert!(compute_unified_sidebar_rect_for_size(LogicalSize::new(1720.0, 900.0), zoom_2x).1);
     }
 
     #[test]

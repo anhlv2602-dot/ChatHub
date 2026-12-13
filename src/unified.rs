@@ -213,6 +213,10 @@ impl UnifiedAggregator {
         }
     }
 
+    pub fn clear_active_override(&mut self) {
+        self.active_override = None;
+    }
+
     pub fn set_active_selection(&mut self, service: ServiceId, thread_id: String) {
         self.set_active_selection_at(service, thread_id, Self::now_ms());
     }
@@ -273,7 +277,10 @@ impl UnifiedAggregator {
             }
             let snippet = clamp_text(&raw.snippet, MAX_SNIPPET_CHARS);
             let time_label = clamp_text(&raw.time_label, MAX_TIME_LABEL_CHARS);
-            let avatar_url = raw.avatar_url.as_deref().and_then(sanitize_avatar_url);
+            let avatar_url = raw
+                .avatar_url
+                .as_deref()
+                .and_then(|u| sanitize_avatar_url(service, u));
             let unread_count = raw.unread_count.min(999);
             let unread = raw.unread || unread_count > 0;
             let native_index = sanitized.len();
@@ -390,8 +397,11 @@ impl UnifiedAggregator {
                 None => {
                     let is_live_new_top = has_baseline
                         && !item.pinned
-                        && unpinned_index < 3
-                        && parsed_age_secs.is_some_and(|age| age <= 180);
+                        && ((unpinned_index < 3
+                            && parsed_age_secs.is_some_and(|age| age <= 180))
+                            || (unpinned_index == 0
+                                && item.unread
+                                && parsed_age_secs.is_none()));
                     let sort_ms = if is_live_new_top {
                         now_ms.saturating_sub(unpinned_index as u64)
                     } else {
@@ -512,7 +522,11 @@ impl UnifiedAggregator {
                     .map(|e| e.sort_ms)
                     .unwrap_or(0);
                 let is_active = if let Some((ov_svc, ov_id, _)) = &self.active_override {
-                    *ov_svc == service && *ov_id == item.id
+                    if *ov_svc == active_service {
+                        *ov_svc == service && *ov_id == item.id
+                    } else {
+                        service == active_service && item.active
+                    }
                 } else {
                     service == active_service && item.active
                 };
@@ -596,7 +610,33 @@ fn clamp_text(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-pub fn sanitize_avatar_url(raw: &str) -> Option<String> {
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_allowed_avatar_host(service: ServiceId, host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    match service {
+        ServiceId::Messenger => {
+            host_matches_domain(&lower, "fbcdn.net")
+                || host_matches_domain(&lower, "fbsbx.com")
+                || host_matches_domain(&lower, "facebook.com")
+                || host_matches_domain(&lower, "cdninstagram.com")
+        }
+        ServiceId::Zalo => {
+            host_matches_domain(&lower, "zadn.vn")
+                || host_matches_domain(&lower, "zdn.vn")
+                || host_matches_domain(&lower, "zaloapp.com")
+                || host_matches_domain(&lower, "zalo.me")
+                || host_matches_domain(&lower, "zalo.cloud")
+        }
+    }
+}
+
+pub fn sanitize_avatar_url(service: ServiceId, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_AVATAR_URL_CHARS {
         return None;
@@ -612,7 +652,7 @@ pub fn sanitize_avatar_url(raw: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?;
-    if host.is_empty() {
+    if host.is_empty() || !is_allowed_avatar_host(service, host) {
         return None;
     }
     Some(parsed.to_string())
@@ -889,12 +929,44 @@ mod tests {
 
     #[test]
     fn sanitizes_avatar_urls_and_clamps_field_lengths() {
-        assert_eq!(sanitize_avatar_url("javascript:alert(1)"), None);
-        assert_eq!(sanitize_avatar_url("http://insecure.example/a.jpg"), None);
-        assert_eq!(sanitize_avatar_url("data:image/png;base64,abc"), None);
         assert_eq!(
-            sanitize_avatar_url("https://scontent.fbcdn.net/v/a.jpg?x=1"),
+            sanitize_avatar_url(ServiceId::Messenger, "javascript:alert(1)"),
+            None
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Messenger, "http://scontent.fbcdn.net/a.jpg"),
+            None
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Messenger, "data:image/png;base64,abc"),
+            None
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Messenger, "https://evil.example.com/pixel.png"),
+            None
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Messenger, "https://s120-ava-talk.zadn.vn/a.jpg"),
+            None
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Messenger, "https://scontent.fbcdn.net/v/a.jpg?x=1"),
             Some("https://scontent.fbcdn.net/v/a.jpg?x=1".to_string())
+        );
+        assert_eq!(
+            sanitize_avatar_url(
+                ServiceId::Messenger,
+                "https://scontent.cdninstagram.com/v/ig.jpg"
+            ),
+            Some("https://scontent.cdninstagram.com/v/ig.jpg".to_string())
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Zalo, "https://s120-ava-talk.zadn.vn/a.jpg"),
+            Some("https://s120-ava-talk.zadn.vn/a.jpg".to_string())
+        );
+        assert_eq!(
+            sanitize_avatar_url(ServiceId::Zalo, "https://evil-zadn.vn/a.jpg"),
+            None
         );
 
         let mut agg = UnifiedAggregator::new();
@@ -1144,5 +1216,80 @@ mod tests {
         let snap = agg.build_snapshot(ServiceId::Messenger, 0, 0);
         let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["Phuong Thao", "Tung Nguyen"]);
+    }
+
+    #[test]
+    fn gates_stale_cross_service_active_override_and_clears_cleanly() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        let mut msg_a = raw("/messages/t/a", "Alice", "hi", "2 phút", false);
+        msg_a.active = true;
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![msg_a],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![raw("z-1", "Zalo Friend", "yo", "1 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        // User clicked Zalo Friend in Unified -> override points to Zalo.
+        agg.set_active_selection_at(ServiceId::Zalo, "z-1".to_string(), t0 + 100);
+        let zalo_snap = agg.build_snapshot(ServiceId::Zalo, 0, 0);
+        assert_eq!(
+            zalo_snap.threads.iter().find(|t| t.active).map(|t| t.id.as_str()),
+            Some("z-1")
+        );
+
+        // Even before explicit clear, switching active_service to Messenger must NOT keep Zalo highlighted.
+        let msg_snap = agg.build_snapshot(ServiceId::Messenger, 0, 0);
+        assert_eq!(
+            msg_snap.threads.iter().find(|t| t.active).map(|t| t.id.as_str()),
+            Some("/messages/t/a")
+        );
+
+        agg.clear_active_override();
+        // Immediate native Zalo snapshot within 800ms grace window takes effect because override was cleared.
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![raw("z-1", "Zalo Friend", "yo", "1 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0 + 150,
+        );
+        let zalo_after_clear = agg.build_snapshot(ServiceId::Zalo, 0, 0);
+        assert!(zalo_after_clear.threads.iter().all(|t| !t.active));
+    }
+
+    #[test]
+    fn places_brand_new_unread_top_thread_with_pending_timestamp_at_top() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![raw("/messages/t/1", "Existing", "old", "10 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        // New unread thread appears at unpinned_index 0 before its relative timestamp renders.
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![
+                raw("/messages/t/new", "New Sender", "Chào anh!", "", true),
+                raw("/messages/t/1", "Existing", "old", "10 phút", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 5_000,
+        );
+
+        let snap = agg.build_snapshot(ServiceId::Messenger, 1, 0);
+        let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["New Sender", "Existing"]);
     }
 }

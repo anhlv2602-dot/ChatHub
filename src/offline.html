@@ -95,6 +95,10 @@
       font-weight: 700;
     }
 
+    body[data-service="zalo"] .icon {
+      background: linear-gradient(135deg, #0068ff, #0a84ff);
+    }
+
     h1 {
       margin: 0 0 10px;
       font-size: 20px;
@@ -136,7 +140,7 @@
     }
   </style>
 </head>
-<body>
+<body data-service="__SERVICE_ID__">
   <main class="card">
     <div class="icon" aria-hidden="true">!</div>
     <h1>Không thể tải __SERVICE_NAME__</h1>
