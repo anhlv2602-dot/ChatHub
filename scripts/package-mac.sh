@@ -55,12 +55,18 @@ cat > "$CONTENTS_DIR/Info.plist" << PLIST
   <string>ChatHub cần quyền truy cập camera cho cuộc gọi video trên Messenger và Zalo.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>ChatHub cần quyền truy cập micro cho cuộc gọi thoại và ghi âm trên Messenger và Zalo.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>ChatHub cần quyền lưu tệp đính kèm từ Messenger và Zalo trực tiếp vào thư mục Downloads.</string>
 </dict>
 </plist>
 PLIST
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE" || true
+  if [ "$CODESIGN_IDENTITY" = "-" ]; then
+    codesign --force --deep --sign "-" "$APP_BUNDLE" || true
+  else
+    codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+  fi
 fi
 
 echo "Built $APP_BUNDLE (v${APP_VERSION}, sign=${CODESIGN_IDENTITY})"

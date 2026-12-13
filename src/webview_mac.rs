@@ -1,6 +1,16 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::url_guard::sanitize_download_path;
+use crate::url_guard::sanitize_download_path_with_reserved;
+
+const DOWNLOAD_RESERVATION_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn in_flight_downloads() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub fn default_downloads_dir() -> PathBuf {
     dirs::download_dir().unwrap_or_else(|| {
@@ -10,10 +20,29 @@ pub fn default_downloads_dir() -> PathBuf {
     })
 }
 
-pub fn resolve_safe_download_destination(raw_name: &str) -> PathBuf {
+/// Reserves a unique, sanitized path inside `~/Downloads` so concurrent downloads
+/// with identical filenames never collide with `NSFileWriteFileExistsError`.
+pub fn reserve_download_destination(raw_name: &str) -> PathBuf {
     let dir = default_downloads_dir();
     let _ = std::fs::create_dir_all(&dir);
-    sanitize_download_path(&dir, raw_name)
+    let now = Instant::now();
+
+    if let Ok(mut map) = in_flight_downloads().lock() {
+        map.retain(|_, ts| now.duration_since(*ts) <= DOWNLOAD_RESERVATION_TTL);
+        let reserved: HashSet<PathBuf> = map.keys().cloned().collect();
+        let dest = sanitize_download_path_with_reserved(&dir, raw_name, &reserved);
+        map.insert(dest.clone(), now);
+        return dest;
+    }
+
+    let empty = HashSet::new();
+    sanitize_download_path_with_reserved(&dir, raw_name, &empty)
+}
+
+pub fn release_download_destination(path: &Path) {
+    if let Ok(mut map) = in_flight_downloads().lock() {
+        map.remove(path);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -39,7 +68,7 @@ mod macos {
     };
     use wry::WebViewExtMacOS;
 
-    use super::resolve_safe_download_destination;
+    use super::{release_download_destination, reserve_download_destination};
     use crate::service::ServiceId;
     use crate::url_guard::is_allowed_subframe_url;
 
@@ -61,7 +90,7 @@ mod macos {
     pub struct ChatHubDownloadDelegateIvars {
         service: ServiceId,
         on_complete: DownloadCompleteCallback,
-        filenames: RefCell<HashMap<usize, String>>,
+        destinations: RefCell<HashMap<usize, (String, std::path::PathBuf)>>,
     }
 
     define_class!(
@@ -81,14 +110,17 @@ mod macos {
                 suggested_filename: &NSString,
                 completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
             ) {
-                let dest = resolve_safe_download_destination(&suggested_filename.to_string());
+                let dest = reserve_download_destination(&suggested_filename.to_string());
                 let file_label = dest
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("download")
                     .to_string();
                 let key = (download as *const WKDownload) as usize;
-                self.ivars().filenames.borrow_mut().insert(key, file_label);
+                self.ivars()
+                    .destinations
+                    .borrow_mut()
+                    .insert(key, (file_label, dest.clone()));
 
                 let path_str = NSString::from_str(&dest.display().to_string());
                 let ns_url = NSURL::fileURLWithPath_isDirectory(&path_str, false);
@@ -98,7 +130,11 @@ mod macos {
             #[unsafe(method(downloadDidFinish:))]
             unsafe fn download_did_finish(&self, download: &WKDownload) {
                 let key = (download as *const WKDownload) as usize;
-                let file_label = self.ivars().filenames.borrow_mut().remove(&key);
+                let entry = self.ivars().destinations.borrow_mut().remove(&key);
+                let file_label = entry.map(|(label, path)| {
+                    release_download_destination(&path);
+                    label
+                });
                 (self.ivars().on_complete)(self.ivars().service, file_label, true);
             }
 
@@ -110,7 +146,11 @@ mod macos {
                 _resume_data: Option<&NSData>,
             ) {
                 let key = (download as *const WKDownload) as usize;
-                let file_label = self.ivars().filenames.borrow_mut().remove(&key);
+                let entry = self.ivars().destinations.borrow_mut().remove(&key);
+                let file_label = entry.map(|(label, path)| {
+                    release_download_destination(&path);
+                    label
+                });
                 (self.ivars().on_complete)(self.ivars().service, file_label, false);
             }
         }
@@ -127,7 +167,7 @@ mod macos {
                 .set_ivars(ChatHubDownloadDelegateIvars {
                     service,
                     on_complete,
-                    filenames: RefCell::new(HashMap::new()),
+                    destinations: RefCell::new(HashMap::new()),
                 });
             unsafe { msg_send![super(this), init] }
         }
@@ -380,7 +420,11 @@ mod macos {
             return false;
         };
         let wk = webview.webview();
-        let url_str = NSString::from_str(url);
+        // Percent-encode Unicode/spaces safely before passing to NSURL::URLWithString.
+        let encoded_url = url::Url::parse(url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| url.to_string());
+        let url_str = NSString::from_str(&encoded_url);
         let Some(ns_url) = NSURL::URLWithString(&url_str) else {
             return false;
         };

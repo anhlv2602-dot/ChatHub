@@ -141,7 +141,11 @@ pub fn load_window_state(monitors: &[MonitorHandle]) -> WindowState {
 }
 
 pub fn capture_normal_bounds(window: &Window, current: &mut WindowBounds) {
-    if !window.is_visible() || window.is_minimized() || window.is_maximized() {
+    if !window.is_visible()
+        || window.is_minimized()
+        || window.is_maximized()
+        || window.fullscreen().is_some()
+    {
         return;
     }
 

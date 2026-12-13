@@ -76,7 +76,7 @@
   }
 
   if (
-    (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') ||
+    window.location.protocol !== 'https:' ||
     !isTrustedMetaHost(window.location.hostname)
   ) {
     return;
@@ -428,15 +428,21 @@
   let patchedMainEl = null;
   let patchedSidebarEl = null;
   let patchedViewportKey = '';
-  let lastSentSidebarWidth = 0;
+  let lastSentSidebarWidth = -1;
+  let lastSentSidebarCollapsed = null;
 
-  function reportMessengerSidebarWidth(mainEl) {
-    if (!mainEl || !mainEl.isConnected) return;
+  function reportMessengerSidebarWidth(mainEl, force) {
+    if (!mainEl || !mainEl.isConnected || !isChatPath(window.location.pathname)) return;
     const left = Math.round(mainEl.getBoundingClientRect().left);
-    if (left < 240 || left > 520) return;
-    if (left === lastSentSidebarWidth) return;
-    lastSentSidebarWidth = left;
-    sendIpc({ action: 'sidebar_width', width: left });
+    if (left < 0 || left > 520) return;
+    const collapsed = left < 220;
+    const widthToSend = collapsed ? 0 : left;
+    if (!force && widthToSend === lastSentSidebarWidth && collapsed === lastSentSidebarCollapsed) {
+      return;
+    }
+    lastSentSidebarWidth = widthToSend;
+    lastSentSidebarCollapsed = collapsed;
+    sendIpc({ action: 'sidebar_width', width: widthToSend, collapsed });
   }
 
   function isLayoutHealthy() {
@@ -1004,10 +1010,10 @@
     const mainRect = mainEl.getBoundingClientRect();
     if (mainRect.left >= 180) {
       mainEl.classList.add('chathub-pane-divider');
-      reportMessengerSidebarWidth(mainEl);
     } else {
       mainEl.classList.remove('chathub-pane-divider');
     }
+    reportMessengerSidebarWidth(mainEl);
 
     return foundFloatingCard || ops.length > 0;
   }
@@ -1034,9 +1040,21 @@
   let observedMainEl = null;
   let mainResizeObserver = null;
 
+  let onlineRecheckTimer = null;
+
   function updateOnlineStatusUi() {
     sendIpc({ action: 'connection_state', online: navigator.onLine !== false });
   }
+
+  window.__chathubScheduleOnlineRecheck = () => {
+    if (onlineRecheckTimer) {
+      clearTimeout(onlineRecheckTimer);
+    }
+    onlineRecheckTimer = setTimeout(() => {
+      onlineRecheckTimer = null;
+      updateOnlineStatusUi();
+    }, 4000);
+  };
 
   function attachMainObserver(mainEl) {
     if (typeof ResizeObserver !== 'function') return;
@@ -1356,10 +1374,10 @@
     threadListObserver = new MutationObserver(() => {
       scheduleUnreadSync(800);
       if (unifiedModeActive) {
-        scheduleUnifiedScrape(650);
+        scheduleUnifiedScrape(220);
       }
     });
-    threadListObserver.observe(rootEl, { childList: true, subtree: true });
+    threadListObserver.observe(rootEl, { childList: true, subtree: true, characterData: true });
   }
 
   let cachedChatsRailEl = null;
@@ -1377,10 +1395,11 @@
 
     cachedChatsRailEl = el;
 
-    // Case A: Explicit unread number inside aria-label (e.g., "Chats, 3 unread" / "Đoạn chat, 3 chưa đọc")
+    // Case A: Explicit unread number inside aria-label (e.g., "Chats, 3 unread" / "Đoạn chat, 99+ chưa đọc")
     const labelNum = /(\d+)\s*(\+)?\s*(unread|chưa đọc|tin nhắn mới|new message)/i.exec(label);
     if (labelNum) {
-      return Number(labelNum[1]) || 0;
+      const n = Number(labelNum[1]) || 0;
+      return labelNum[2] && n >= 99 ? 100 : n;
     }
 
     // Case B: Small numeric pill badge inside the Chats rail button
@@ -1393,7 +1412,7 @@
       if (sr.width >= 10 && sr.width <= 42 && sr.height >= 10 && sr.height <= 26) {
         const parsed = parseInt(txt, 10);
         if (Number.isFinite(parsed) && parsed > 0) {
-          return parsed;
+          return txt.endsWith('+') && parsed >= 99 ? 100 : parsed;
         }
       }
     }
@@ -1518,6 +1537,10 @@
       (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
       document.querySelector('div[role="main"]');
     const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    // Preserve last valid snapshot when Messenger collapses to its 88px icon rail (titles hidden in DOM).
+    if (mainEl && mainLeft < 220) {
+      return null;
+    }
     const isSplit = mainLeft >= 180;
 
     let links = null;
@@ -1577,7 +1600,7 @@
 
   function syncUnreadCount() {
     const count = countUnreadMessengerThreads();
-    if (count === lastSentUnreadCount) return;
+    if (count === null || count === lastSentUnreadCount) return;
     lastSentUnreadCount = count;
     sendIpc({ action: 'unread_count', count });
   }
@@ -1822,6 +1845,12 @@
     return null;
   }
 
+  function normalizeThreadPath(rawPath) {
+    const p = String(rawPath || '').trim();
+    if (!p || p === '/') return p;
+    return p.replace(/\/+$/, '');
+  }
+
   function extractMessengerRowInfo(rowEl, linkEl, threadPath) {
     const rowRect = rowEl.getBoundingClientRect();
     const textParts = [];
@@ -1885,7 +1914,7 @@
       )
     );
     const active =
-      window.location.pathname === threadPath ||
+      normalizeThreadPath(window.location.pathname) === threadPath ||
       linkEl.getAttribute('aria-current') === 'page';
 
     return {
@@ -1918,6 +1947,10 @@
       (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
       document.querySelector('div[role="main"]');
     const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    // Preserve last valid snapshot when Messenger collapses to its 88px icon rail (titles hidden in DOM).
+    if (mainEl && mainLeft < 220) {
+      return null;
+    }
     const isSplit = mainLeft >= 180;
 
     let links = null;
@@ -1945,7 +1978,9 @@
       const link = links[i];
       let threadPath = '';
       try {
-        threadPath = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+        threadPath = normalizeThreadPath(
+          new URL(link.getAttribute('href') || '', window.location.href).pathname
+        );
       } catch {
         continue;
       }
@@ -2028,15 +2063,31 @@
       }
     }
 
-    // Fallback: Messenger's photo/video lightbox places a download button in the top-right chrome
-    // (`top <= 96, right >= vw - 220`) which never exists in normal chat view (only call/video/info).
+    // Fallback: Messenger's photo/video lightbox places a download button in the top-right portal chrome
+    // outside div[role="main"] and the info panel (`[role="complementary"]`).
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
     const dlBtns = document.querySelectorAll(
       '[aria-label*="tải xuống" i], [aria-label*="download" i], a[download]'
     );
     for (let i = 0; i < dlBtns.length; i += 1) {
       const b = dlBtns[i];
+      if (mainEl && mainEl.contains(b)) continue;
+      if (cachedInfoPanelEl && cachedInfoPanelEl.isConnected && cachedInfoPanelEl.contains(b)) {
+        continue;
+      }
+      if (b.closest('[role="complementary"]')) continue;
       const br = b.getBoundingClientRect();
-      if (br.width >= 18 && br.width <= 72 && br.height >= 18 && br.height <= 72 && br.top >= 0 && br.top <= 96 && br.right >= vw - 220) {
+      if (
+        br.width >= 18 &&
+        br.width <= 72 &&
+        br.height >= 18 &&
+        br.height <= 72 &&
+        br.top >= 0 &&
+        br.top <= 96 &&
+        br.right >= vw - 220
+      ) {
         return true;
       }
     }
@@ -2044,11 +2095,205 @@
     return false;
   }
 
+  const nudgedPopovers = new Map();
+
+  function restorePopoverNudge(el) {
+    if (!el || !el.style) return;
+    const saved = nudgedPopovers.get(el);
+    if (saved) {
+      if (saved.inlineValue) {
+        el.style.setProperty('translate', saved.inlineValue, saved.inlinePriority);
+      } else {
+        el.style.removeProperty('translate');
+      }
+    } else {
+      el.style.removeProperty('translate');
+    }
+    delete el.dataset.chathubNudgeDx;
+    nudgedPopovers.delete(el);
+  }
+
+  function restoreNudgedPopovers() {
+    for (const el of Array.from(nudgedPopovers.keys())) {
+      restorePopoverNudge(el);
+    }
+    nudgedPopovers.clear();
+  }
+
+  function hasFloatingPosition(el, stopA, stopB) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 4) {
+      if ((stopA && cur.contains(stopA)) || (stopB && cur.contains(stopB))) return false;
+      const pos = window.getComputedStyle(cur).position;
+      if (pos === 'fixed' || pos === 'absolute') return true;
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function splitCssTranslateTokens(raw) {
+    const tokens = [];
+    let cur = '';
+    let parenDepth = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === '(') {
+        parenDepth += 1;
+        cur += ch;
+      } else if (ch === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+        cur += ch;
+      } else if (/\s/.test(ch) && parenDepth === 0) {
+        if (cur) {
+          tokens.push(cur);
+          cur = '';
+        }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) tokens.push(cur);
+    return tokens;
+  }
+
+  function nudgePopoverElement(el, mainLeft, vw, vh, sidebarRoot, mainEl, directTarget) {
+    if (!(el instanceof Element) || !el.isConnected) return false;
+    if (sidebarRoot && (sidebarRoot.contains(el) || el.contains(sidebarRoot))) return false;
+    if (mainEl && el.contains(mainEl)) return false;
+
+    // Climb to the outermost bounded floating popover container (so shadows & pointers move together),
+    // except when directly re-validating an already-nudged element.
+    let target = el;
+    if (!directTarget) {
+      let cur = el.parentElement;
+      let depth = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 10) {
+        if (sidebarRoot && cur.contains(sidebarRoot)) break;
+        if (mainEl && cur.contains(mainEl)) break;
+        const cr = cur.getBoundingClientRect();
+        if (cr.width > 640 || cr.height > vh - 36) break;
+        if (cr.width >= 48 && cr.height >= 28) {
+          target = cur;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    }
+
+    if (!hasFloatingPosition(target, sidebarRoot, mainEl)) {
+      if (nudgedPopovers.has(target)) restorePopoverNudge(target);
+      return false;
+    }
+
+    const r = target.getBoundingClientRect();
+    if (r.width < 48 || r.width > 640 || r.height < 28 || r.height > vh - 36) {
+      if (nudgedPopovers.has(target)) restorePopoverNudge(target);
+      return false;
+    }
+
+    const prevDx = parseFloat(target.dataset.chathubNudgeDx || '0') || 0;
+    const baseLeft = r.left - prevDx;
+    const baseRight = r.right - prevDx;
+
+    // Self-heal if React reused the portal node on the right side without overhanging.
+    if (baseLeft >= mainLeft + 2 || baseLeft < -120 || baseRight <= 16) {
+      if (prevDx !== 0 || nudgedPopovers.has(target)) {
+        restorePopoverNudge(target);
+      }
+      return false;
+    }
+
+    const needed = Math.ceil(mainLeft + 12 - baseLeft);
+    const maxShift = Math.max(0, Math.floor(vw - 12 - baseRight));
+    const nextDx = Math.min(440, Math.min(needed, maxShift));
+    if (nextDx <= 0) {
+      if (prevDx !== 0 || nudgedPopovers.has(target)) {
+        restorePopoverNudge(target);
+      }
+      return false;
+    }
+
+    let saved = nudgedPopovers.get(target);
+    if (!saved) {
+      const cs = window.getComputedStyle(target);
+      const compTranslate = cs.translate && cs.translate !== 'none' ? cs.translate.trim() : '';
+      const tokens = compTranslate ? splitCssTranslateTokens(compTranslate) : [];
+      saved = {
+        inlineValue: target.style.getPropertyValue('translate'),
+        inlinePriority: target.style.getPropertyPriority('translate'),
+        baseX: tokens[0] || '',
+        baseY: tokens[1] || '0px',
+      };
+      nudgedPopovers.set(target, saved);
+    }
+
+    if (nextDx !== prevDx) {
+      const xExpr = saved.baseX ? `calc(${saved.baseX} + ${nextDx}px)` : `${nextDx}px`;
+      target.dataset.chathubNudgeDx = String(nextDx);
+      target.style.setProperty('translate', `${xExpr} ${saved.baseY}`, 'important');
+    }
+    return true;
+  }
+
+  function nudgeMessengerOverhangingPopovers() {
+    if (!unifiedModeActive || lastOverlayYielded) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 600 || vh < 320) return;
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    if (!mainEl) return;
+    const mainLeft = Math.round(mainEl.getBoundingClientRect().left);
+    if (mainLeft < 220 || mainLeft > 560) {
+      restoreNudgedPopovers();
+      return;
+    }
+
+    const sidebarRoot =
+      (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
+      (cachedThreadListRoot && cachedThreadListRoot.isConnected && cachedThreadListRoot) ||
+      document.querySelector('div[role="navigation"]');
+
+    // Clean up detached entries and re-validate existing nudged portals against reuse drift.
+    for (const el of Array.from(nudgedPopovers.keys())) {
+      if (!el || !el.isConnected) {
+        nudgedPopovers.delete(el);
+      } else {
+        nudgePopoverElement(el, mainLeft, vw, vh, sidebarRoot, mainEl, true);
+      }
+    }
+
+    // 1. Check ARIA popovers (Sticker/GIF/Emoji/Reaction/Context Menu/Mention dialogs).
+    const popovers = document.querySelectorAll('[role="dialog"], [role="menu"], [role="listbox"]');
+    for (let i = 0; i < popovers.length; i += 1) {
+      nudgePopoverElement(popovers[i], mainLeft, vw, vh, sidebarRoot, mainEl);
+    }
+
+    // 2. Role-agnostic hit-test just left of the divider line to catch non-ARIA composer/message popovers.
+    const probeX = Math.max(20, mainLeft - 14);
+    const probeYs = [vh - 90, vh - 170, vh - 270, vh - 380, Math.round(vh * 0.35)];
+    for (let i = 0; i < probeYs.length; i += 1) {
+      const py = probeYs[i];
+      if (py < 24 || py > vh - 24) continue;
+      const hit = document.elementFromPoint(probeX, py);
+      if (hit && (!sidebarRoot || !sidebarRoot.contains(hit))) {
+        nudgePopoverElement(hit, mainLeft, vw, vh, sidebarRoot, mainEl);
+      }
+    }
+  }
+
   function checkMessengerOverlayYield() {
     const yielded = unifiedModeActive ? hasMessengerFullscreenOverlay() : false;
     if (yielded !== lastOverlayYielded) {
       lastOverlayYielded = yielded;
       sendIpc({ action: 'overlay_yield', yielded });
+    }
+    if (unifiedModeActive && !yielded) {
+      nudgeMessengerOverhangingPopovers();
     }
   }
 
@@ -2060,6 +2305,7 @@
       return;
     }
     const snapshot = scrapeMessengerThreads();
+    if (!snapshot) return;
     const fp = nativeStringify(snapshot);
     if (!force && fp === lastUnifiedFingerprint) return;
     lastUnifiedFingerprint = fp;
@@ -2115,22 +2361,60 @@
   document.addEventListener(
     'click',
     () => {
-      if (unifiedModeActive) scheduleOverlayYieldCheck([60, 220, 550]);
+      if (unifiedModeActive) scheduleOverlayYieldCheck([25, 110, 260, 550]);
+    },
+    { capture: true, passive: true }
+  );
+  document.addEventListener(
+    'contextmenu',
+    () => {
+      if (unifiedModeActive) scheduleOverlayYieldCheck([25, 110, 260]);
+    },
+    { capture: true, passive: true }
+  );
+  let lastTriggerInputTs = 0;
+  document.addEventListener(
+    'input',
+    (event) => {
+      if (!unifiedModeActive) return;
+      const inserted = typeof event.data === 'string' ? event.data : '';
+      if (!inserted || !/[@/:]/.test(inserted)) return;
+      const now = performance.now();
+      if (now - lastTriggerInputTs < 120) return;
+      lastTriggerInputTs = now;
+      scheduleOverlayYieldCheck([30, 140]);
     },
     { capture: true, passive: true }
   );
   window.addEventListener(
     'keydown',
     (event) => {
-      if (unifiedModeActive && event.key === 'Escape') {
+      if (!unifiedModeActive) return;
+      if (event.key === 'Escape') {
         scheduleOverlayYieldCheck([60, 220]);
+      } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        scheduleUnifiedScrape(350);
       }
     },
     { capture: true, passive: true }
   );
 
+  window.__chathubRefreshUnified = () => {
+    if (unifiedModeActive) {
+      pushMessengerUnifiedSnapshot(false);
+    }
+  };
+
   window.__chathubSetUnifiedActive = (enabled) => {
     const next = Boolean(enabled);
+    if (next) {
+      const mainEl =
+        (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+        document.querySelector('div[role="main"]');
+      if (mainEl) {
+        reportMessengerSidebarWidth(mainEl, true);
+      }
+    }
     if (unifiedModeActive === next) {
       if (next) {
         pushMessengerUnifiedSnapshot(true);
@@ -2151,13 +2435,14 @@
       }, 2400);
     } else {
       stopUnifiedPolling();
+      restoreNudgedPopovers();
       checkMessengerOverlayYield();
     }
   };
 
   window.__chathubOpenThread = (threadId) => {
     if (typeof threadId !== 'string' || !threadId) return false;
-    const normalized = threadId.trim();
+    const normalized = normalizeThreadPath(threadId);
     if (!/^\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)/i.test(normalized)) {
       return false;
     }
@@ -2169,7 +2454,9 @@
     for (let i = 0; i < links.length; i += 1) {
       const link = links[i];
       try {
-        const p = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+        const p = normalizeThreadPath(
+          new URL(link.getAttribute('href') || '', window.location.href).pathname
+        );
         if (p === normalized) {
           link.click();
           if (unifiedModeActive) {
@@ -2239,6 +2526,12 @@
   );
   window.addEventListener('load', () => {
     syncAll(true);
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    if (mainEl) {
+      reportMessengerSidebarWidth(mainEl, true);
+    }
     scheduleCardFlatten(220, [600, 1300], true);
     scheduleInfoPanelSync(220, [550, 1000]);
     scheduleUnreadSync(500);

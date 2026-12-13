@@ -54,7 +54,7 @@
   }
 
   if (
-    (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') ||
+    window.location.protocol !== 'https:' ||
     !isTrustedZaloHost(window.location.hostname)
   ) {
     return;
@@ -296,6 +296,7 @@
   // list divider to Messenger's live measured split X coordinate so Cmd+1 <-> Cmd+2 has zero jump.
   let targetSidebarX = 373;
   let zaloRailHidden = true;
+  let hasSyncedRailAfterListMount = false;
   let cachedZaloRailEl = null;
   let isDispatchingSyntheticResize = false;
   const compensatedOffsets = new Map();
@@ -636,7 +637,7 @@
     if (!m) return null;
     const n = parseInt(m[1], 10);
     if (!Number.isFinite(n) || n < 0) return null;
-    return m[2] ? Math.max(n, 100) : n;
+    return m[2] && n >= 99 ? 100 : n;
   }
 
   function readZaloUnreadCount() {
@@ -667,6 +668,12 @@
   }
 
   function syncUnreadCount() {
+    if (!hasSyncedRailAfterListMount && document.getElementById('conversationListId')) {
+      hasSyncedRailAfterListMount = true;
+      if (isZaloRailEffectivelyHidden()) {
+        scheduleZaloRailSync(80, [400]);
+      }
+    }
     const count = readZaloUnreadCount();
     if (count === lastSentUnreadCount) return;
     lastSentUnreadCount = count;
@@ -1196,18 +1203,43 @@
     };
   }
 
+  let lastAutoTabSwitchTs = 0;
+
+  function ensureZaloMessagesTabVisible() {
+    if (isZaloAuthScreen()) return;
+    if (document.getElementById('conversationListId')) return;
+    const now = performance.now();
+    if (now - lastAutoTabSwitchTs < 3000) return;
+    const msgTabBtn = document.querySelector(
+      '[data-id="div_Main_TabMsg"], [data-translate-title="STR_TAB_MESSAGE"]'
+    );
+    if (msgTabBtn instanceof HTMLElement) {
+      lastAutoTabSwitchTs = now;
+      try {
+        msgTabBtn.click();
+      } catch {}
+    }
+  }
+
   function attachZaloConvListObserver(root) {
-    if (!root || observedConvListEl === root) return;
+    if (!root) return;
+    if (!hasSyncedRailAfterListMount) {
+      hasSyncedRailAfterListMount = true;
+      if (isZaloRailEffectivelyHidden()) {
+        syncZaloLeftRailLayout();
+      }
+    }
+    if (observedConvListEl === root) return;
     if (convListObserver) {
       convListObserver.disconnect();
     }
     observedConvListEl = root;
     convListObserver = new MutationObserver(() => {
       if (unifiedModeActive) {
-        scheduleZaloUnifiedScrape(700);
+        scheduleZaloUnifiedScrape(250);
       }
     });
-    convListObserver.observe(root, { childList: true, subtree: true });
+    convListObserver.observe(root, { childList: true, subtree: true, characterData: true });
   }
 
   function scrapeZaloThreads() {
@@ -1294,11 +1326,197 @@
     return false;
   }
 
+  const nudgedZaloPopovers = new Map();
+
+  function restoreZaloPopoverNudge(el) {
+    if (!el || !el.style) return;
+    const saved = nudgedZaloPopovers.get(el);
+    if (saved) {
+      if (saved.inlineValue) {
+        el.style.setProperty('translate', saved.inlineValue, saved.inlinePriority);
+      } else {
+        el.style.removeProperty('translate');
+      }
+    } else {
+      el.style.removeProperty('translate');
+    }
+    delete el.dataset.chathubNudgeDx;
+    nudgedZaloPopovers.delete(el);
+  }
+
+  function restoreNudgedZaloPopovers() {
+    for (const el of Array.from(nudgedZaloPopovers.keys())) {
+      restoreZaloPopoverNudge(el);
+    }
+    nudgedZaloPopovers.clear();
+  }
+
+  function hasZaloFloatingPosition(el, chatListPane) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur !== document.body && cur !== document.documentElement && depth < 4) {
+      if (chatListPane && cur.contains(chatListPane)) return false;
+      const pos = window.getComputedStyle(cur).position;
+      if (pos === 'fixed' || pos === 'absolute') return true;
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return false;
+  }
+
+  function splitCssTranslateTokens(raw) {
+    const tokens = [];
+    let cur = '';
+    let parenDepth = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (ch === '(') {
+        parenDepth += 1;
+        cur += ch;
+      } else if (ch === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+        cur += ch;
+      } else if (/\s/.test(ch) && parenDepth === 0) {
+        if (cur) {
+          tokens.push(cur);
+          cur = '';
+        }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) tokens.push(cur);
+    return tokens;
+  }
+
+  function nudgeZaloPopoverElement(el, splitX, vw, vh, chatListPane, msgContainer, directTarget) {
+    if (!(el instanceof Element) || !el.isConnected) return false;
+    if (chatListPane && (chatListPane.contains(el) || el.contains(chatListPane))) return false;
+    if (msgContainer && (msgContainer.contains(el) || el.contains(msgContainer))) {
+      // Only allow true fixed/absolute overlays mounted inside messageViewContainer, never in-flow bubbles.
+      const selfPos = window.getComputedStyle(el).position;
+      if (selfPos !== 'fixed' && selfPos !== 'absolute') return false;
+    }
+
+    let target = el;
+    if (!directTarget) {
+      let cur = el.parentElement;
+      let depth = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 10) {
+        if (chatListPane && cur.contains(chatListPane)) break;
+        if (msgContainer && (cur === msgContainer || cur.contains(msgContainer))) break;
+        const cr = cur.getBoundingClientRect();
+        if (cr.width > 640 || cr.height > vh - 36) break;
+        if (cr.width >= 48 && cr.height >= 28) {
+          target = cur;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    }
+
+    if (!hasZaloFloatingPosition(target, chatListPane)) {
+      if (nudgedZaloPopovers.has(target)) restoreZaloPopoverNudge(target);
+      return false;
+    }
+
+    const r = target.getBoundingClientRect();
+    if (r.width < 48 || r.width > 640 || r.height < 28 || r.height > vh - 36) {
+      if (nudgedZaloPopovers.has(target)) restoreZaloPopoverNudge(target);
+      return false;
+    }
+
+    const prevDx = parseFloat(target.dataset.chathubNudgeDx || '0') || 0;
+    const baseLeft = r.left - prevDx;
+    const baseRight = r.right - prevDx;
+
+    if (baseLeft >= splitX + 2 || baseLeft < -120 || baseRight <= 16) {
+      if (prevDx !== 0 || nudgedZaloPopovers.has(target)) {
+        restoreZaloPopoverNudge(target);
+      }
+      return false;
+    }
+
+    const needed = Math.ceil(splitX + 12 - baseLeft);
+    const maxShift = Math.max(0, Math.floor(vw - 12 - baseRight));
+    const nextDx = Math.min(440, Math.min(needed, maxShift));
+    if (nextDx <= 0) {
+      if (prevDx !== 0 || nudgedZaloPopovers.has(target)) {
+        restoreZaloPopoverNudge(target);
+      }
+      return false;
+    }
+
+    let saved = nudgedZaloPopovers.get(target);
+    if (!saved) {
+      const cs = window.getComputedStyle(target);
+      const compTranslate = cs.translate && cs.translate !== 'none' ? cs.translate.trim() : '';
+      const tokens = compTranslate ? splitCssTranslateTokens(compTranslate) : [];
+      saved = {
+        inlineValue: target.style.getPropertyValue('translate'),
+        inlinePriority: target.style.getPropertyPriority('translate'),
+        baseX: tokens[0] || '',
+        baseY: tokens[1] || '0px',
+      };
+      nudgedZaloPopovers.set(target, saved);
+    }
+
+    if (nextDx !== prevDx) {
+      const xExpr = saved.baseX ? `calc(${saved.baseX} + ${nextDx}px)` : `${nextDx}px`;
+      target.dataset.chathubNudgeDx = String(nextDx);
+      target.style.setProperty('translate', `${xExpr} ${saved.baseY}`, 'important');
+    }
+    return true;
+  }
+
+  function nudgeZaloOverhangingPopovers() {
+    if (!unifiedModeActive || lastOverlayYielded) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 600 || vh < 320) return;
+
+    const chatListPane = findZaloChatListPane(cachedZaloRailEl);
+    if (!chatListPane || !chatListPane.isConnected) return;
+    const splitX = Math.round(chatListPane.getBoundingClientRect().right);
+    if (splitX < 180 || splitX > 560) return;
+
+    const msgContainer = document.getElementById('messageViewContainer');
+
+    for (const el of Array.from(nudgedZaloPopovers.keys())) {
+      if (!el || !el.isConnected) {
+        nudgedZaloPopovers.delete(el);
+      } else {
+        nudgeZaloPopoverElement(el, splitX, vw, vh, chatListPane, msgContainer, true);
+      }
+    }
+
+    const popovers = document.querySelectorAll(
+      '[role="dialog"], [role="menu"], [role="listbox"], .zl-popover, [class*="popover" i], [class*="context-menu" i], [class*="mention" i]'
+    );
+    for (let i = 0; i < popovers.length; i += 1) {
+      nudgeZaloPopoverElement(popovers[i], splitX, vw, vh, chatListPane, msgContainer);
+    }
+
+    const probeX = Math.max(20, splitX - 14);
+    const probeYs = [vh - 90, vh - 170, vh - 270, vh - 380, Math.round(vh * 0.35)];
+    for (let i = 0; i < probeYs.length; i += 1) {
+      const py = probeYs[i];
+      if (py < 24 || py > vh - 24) continue;
+      const hit = document.elementFromPoint(probeX, py);
+      if (hit && !chatListPane.contains(hit)) {
+        nudgeZaloPopoverElement(hit, splitX, vw, vh, chatListPane, msgContainer);
+      }
+    }
+  }
+
   function checkZaloOverlayYield() {
     const yielded = unifiedModeActive ? hasZaloFullscreenOverlay() : false;
     if (yielded !== lastOverlayYielded) {
       lastOverlayYielded = yielded;
       sendIpc({ action: 'overlay_yield', yielded });
+    }
+    if (unifiedModeActive && !yielded) {
+      nudgeZaloOverhangingPopovers();
     }
   }
 
@@ -1371,19 +1589,49 @@
   document.addEventListener(
     'click',
     () => {
-      if (unifiedModeActive) scheduleZaloOverlayYieldCheck([60, 220, 550]);
+      if (unifiedModeActive) scheduleZaloOverlayYieldCheck([25, 110, 260, 550]);
+    },
+    { capture: true, passive: true }
+  );
+  document.addEventListener(
+    'contextmenu',
+    () => {
+      if (unifiedModeActive) scheduleZaloOverlayYieldCheck([25, 110, 260]);
+    },
+    { capture: true, passive: true }
+  );
+  let lastZaloTriggerInputTs = 0;
+  document.addEventListener(
+    'input',
+    (event) => {
+      if (!unifiedModeActive) return;
+      const inserted = typeof event.data === 'string' ? event.data : '';
+      if (!inserted || !/[@/:]/.test(inserted)) return;
+      const now = performance.now();
+      if (now - lastZaloTriggerInputTs < 120) return;
+      lastZaloTriggerInputTs = now;
+      scheduleZaloOverlayYieldCheck([30, 140]);
     },
     { capture: true, passive: true }
   );
   window.addEventListener(
     'keydown',
     (event) => {
-      if (unifiedModeActive && event.key === 'Escape') {
+      if (!unifiedModeActive) return;
+      if (event.key === 'Escape') {
         scheduleZaloOverlayYieldCheck([60, 220]);
+      } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        scheduleZaloUnifiedScrape(350);
       }
     },
     { capture: true, passive: true }
   );
+
+  window.__chathubRefreshUnified = () => {
+    if (unifiedModeActive) {
+      pushZaloUnifiedSnapshot(false);
+    }
+  };
 
   window.__chathubSetUnifiedActive = (enabled) => {
     const next = Boolean(enabled);
@@ -1401,32 +1649,185 @@
     if (unifiedModeActive) {
       stopZaloUnifiedPolling();
       tryAutoActivateZalo(true);
+      ensureZaloMessagesTabVisible();
       lastUnifiedFingerprint = '';
       pushZaloUnifiedSnapshot(true);
       checkZaloOverlayYield();
       unifiedPollTimer = setInterval(() => {
         if (!unifiedModeActive) return;
+        ensureZaloMessagesTabVisible();
         pushZaloUnifiedSnapshot(false);
         checkZaloOverlayYield();
       }, 2400);
     } else {
       stopZaloUnifiedPolling();
+      restoreNudgedZaloPopovers();
       checkZaloOverlayYield();
     }
   };
+
+  function isZaloRowActionControl(el, stopAt) {
+    let cur = el;
+    while (cur && cur !== stopAt && cur !== document.body) {
+      const r = cur.getBoundingClientRect();
+      const isCompact = r.width > 0 && r.width <= 48 && r.height > 0 && r.height <= 48;
+      if (isCompact) {
+        const tag = cur.tagName;
+        const role = cur.getAttribute('role') || '';
+        const cls = typeof cur.className === 'string' ? cur.className : '';
+        if (
+          tag === 'BUTTON' ||
+          tag === 'A' ||
+          role === 'button' ||
+          role === 'menuitem' ||
+          /\b(?:more|menu|action|mute|pin|delete|option|close)\b/i.test(cls)
+        ) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function findZaloRowClickTarget(rowEl, rowRect, expectedTitle) {
+    let anchor = null;
+
+    // 1. Prefer the conversation title element (strictly inside .conv-item / .msg-item).
+    const titleNode = rowEl.querySelector(
+      '.conv-item-title__name, [class*="conv-item-title"] [class*="name"], [class*="item-title-name"]'
+    );
+    if (titleNode instanceof HTMLElement && !isZaloRowActionControl(titleNode, rowEl)) {
+      anchor = titleNode;
+    }
+
+    // 2. Fallback for obfuscated class names: locate the title text node's parent inside rowEl.
+    if (!anchor) {
+      const expectedKey = normalizeZaloTitleKey(expectedTitle);
+      if (expectedKey) {
+        const walker = document.createTreeWalker(rowEl, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        let scanned = 0;
+        while (node && scanned < 60) {
+          scanned += 1;
+          const txt = normalizeZaloTitleKey(node.nodeValue || '');
+          if (
+            txt &&
+            (txt === expectedKey || expectedKey.startsWith(txt) || txt.startsWith(expectedKey)) &&
+            node.parentElement instanceof HTMLElement &&
+            !isZaloRowActionControl(node.parentElement, rowEl)
+          ) {
+            anchor = node.parentElement;
+            break;
+          }
+          node = walker.nextNode();
+        }
+      }
+    }
+
+    // 3. Fallback to inner conversation body / item wrapper.
+    if (!anchor) {
+      const inner = rowEl.querySelector(
+        '.conv-item-body__main, .conv-message, [class*="conv-message"], .conv-item, .msg-item, .chat-item'
+      );
+      if (inner instanceof HTMLElement && !isZaloRowActionControl(inner, rowEl)) {
+        anchor = inner;
+      }
+    }
+
+    if (!anchor) {
+      anchor = rowEl;
+    }
+
+    // Ensure row is inside viewport so hit-test and coordinates match a real user click.
+    const liveRowRect = rowEl.getBoundingClientRect();
+    if (liveRowRect.bottom <= 48 || liveRowRect.top >= window.innerHeight - 12) {
+      try {
+        rowEl.scrollIntoView({ block: 'nearest' });
+      } catch {}
+    }
+
+    const ar = anchor.getBoundingClientRect();
+    const useRect = ar.width > 0 && ar.height > 0 ? ar : rowEl.getBoundingClientRect() || rowRect;
+    const cx = Math.round(useRect.left + Math.min(40, Math.max(8, useRect.width * 0.4)));
+    const cy = Math.round(useRect.top + useRect.height * 0.5);
+
+    // If Zalo layers a click-capture element or inner span at (cx, cy) inside rowEl, click it directly.
+    if (cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight) {
+      const hit = document.elementFromPoint(cx, cy);
+      if (hit instanceof HTMLElement && rowEl.contains(hit) && !isZaloRowActionControl(hit, rowEl)) {
+        return { target: hit, cx, cy };
+      }
+    }
+
+    return { target: anchor, cx, cy };
+  }
+
+  function dispatchZaloRowActivate(rowEl, rowRect, expectedTitle) {
+    const { target, cx, cy } = findZaloRowClickTarget(rowEl, rowRect, expectedTitle);
+    const common = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      screenX: cx,
+      screenY: cy,
+      clientX: cx,
+      clientY: cy,
+      button: 0,
+      which: 1,
+      detail: 1,
+    };
+
+    if (typeof PointerEvent === 'function') {
+      target.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          ...common,
+          buttons: 1,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+        })
+      );
+    }
+    target.dispatchEvent(new MouseEvent('mousedown', { ...common, buttons: 1 }));
+    if (typeof PointerEvent === 'function') {
+      target.dispatchEvent(
+        new PointerEvent('pointerup', {
+          ...common,
+          buttons: 0,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+        })
+      );
+    }
+    target.dispatchEvent(new MouseEvent('mouseup', { ...common, buttons: 0 }));
+    target.dispatchEvent(new MouseEvent('click', { ...common, buttons: 0 }));
+  }
 
   function clickZaloRowByMatch(threadId, fallbackTitle) {
     const root = findZaloConversationListRoot();
     if (!root) return false;
     const rows = collectZaloConversationRows(root);
     const targetTitleKey = normalizeZaloTitleKey(fallbackTitle);
+    const baseThreadId =
+      typeof threadId === 'string' && threadId.startsWith('title:')
+        ? threadId.replace(/#\d+$/, '')
+        : threadId;
 
+    let prefixMatch = null;
     for (let i = 0; i < rows.length; i += 1) {
       const info = extractZaloRowInfo(rows[i].el, rows[i].rect);
       if (!info) continue;
-      if (info.id === threadId || (targetTitleKey && normalizeZaloTitleKey(info.title) === targetTitleKey)) {
+      const infoTitleKey = normalizeZaloTitleKey(info.title);
+      const exactMatch =
+        info.id === threadId ||
+        info.id === baseThreadId ||
+        (targetTitleKey && infoTitleKey === targetTitleKey);
+      if (exactMatch) {
         try {
-          rows[i].el.click();
+          dispatchZaloRowActivate(rows[i].el, rows[i].rect, info.title);
           if (unifiedModeActive) {
             scheduleZaloUnifiedScrape(320);
           }
@@ -1435,27 +1836,93 @@
           return false;
         }
       }
+      if (
+        !prefixMatch &&
+        targetTitleKey &&
+        targetTitleKey.length >= 10 &&
+        (infoTitleKey.startsWith(targetTitleKey) || targetTitleKey.startsWith(infoTitleKey))
+      ) {
+        prefixMatch = { row: rows[i], title: info.title };
+      }
+    }
+
+    if (prefixMatch) {
+      try {
+        dispatchZaloRowActivate(prefixMatch.row.el, prefixMatch.row.rect, prefixMatch.title);
+        if (unifiedModeActive) {
+          scheduleZaloUnifiedScrape(320);
+        }
+        return true;
+      } catch {
+        return false;
+      }
     }
     return false;
   }
 
+  function findZaloListScroller(root) {
+    if (!root) return null;
+    if (root.scrollHeight > root.clientHeight + 20) return root;
+    const divs = root.querySelectorAll('div');
+    const limit = Math.min(divs.length, 40);
+    for (let i = 0; i < limit; i += 1) {
+      const el = divs[i];
+      if (el.scrollHeight > el.clientHeight + 20 && el.clientHeight >= 160) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  let zaloOpenThreadSeq = 0;
+  let zaloOpenThreadTimer = null;
+
   window.__chathubOpenThread = (threadId, fallbackTitle) => {
+    zaloOpenThreadSeq += 1;
+    const seq = zaloOpenThreadSeq;
+    if (zaloOpenThreadTimer) {
+      clearTimeout(zaloOpenThreadTimer);
+      zaloOpenThreadTimer = null;
+    }
+
+    if (!findZaloConversationListRoot()) {
+      ensureZaloMessagesTabVisible();
+    }
     if (clickZaloRowByMatch(threadId, fallbackTitle)) {
       return true;
     }
-    // Fallback: if Zalo's virtualized list was scrolled down, jump to top and retry once.
+
+    // Fallback: step-scroll Zalo's virtualized conversation list to locate offscreen threads.
     const root = findZaloConversationListRoot();
-    if (!root) return false;
-    const scrollers = [root, ...root.querySelectorAll('div')];
-    for (let i = 0; i < Math.min(scrollers.length, 24); i += 1) {
-      const el = scrollers[i];
-      if (el.scrollTop > 0) {
-        el.scrollTop = 0;
+    const scroller = findZaloListScroller(root);
+    const step = scroller ? Math.max(240, Math.floor(scroller.clientHeight * 0.75)) : 0;
+    const maxScroll = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
+    const stops = scroller
+      ? [0, step, step * 2, step * 3, step * 4].filter((pos, idx, arr) => {
+          const clamped = Math.min(pos, maxScroll);
+          return idx === 0 || clamped > Math.min(arr[idx - 1], maxScroll);
+        })
+      : [0];
+
+    let idx = 0;
+    const tryNextStep = () => {
+      if (seq !== zaloOpenThreadSeq) return;
+      if (clickZaloRowByMatch(threadId, fallbackTitle)) return;
+      if (idx >= stops.length) return;
+      if (scroller) {
+        scroller.scrollTop = Math.min(stops[idx], maxScroll);
       }
-    }
-    setTimeout(() => {
-      clickZaloRowByMatch(threadId, fallbackTitle);
-    }, 120);
+      idx += 1;
+      zaloOpenThreadTimer = setTimeout(() => {
+        zaloOpenThreadTimer = null;
+        if (seq !== zaloOpenThreadSeq) return;
+        if (!clickZaloRowByMatch(threadId, fallbackTitle) && idx < stops.length) {
+          tryNextStep();
+        }
+      }, 90);
+    };
+
+    tryNextStep();
     return true;
   };
 
@@ -1495,6 +1962,17 @@
 
   injectZaloPolishStyle();
   applyRootRailClass();
+
+  let zaloOnlineRecheckTimer = null;
+  window.__chathubScheduleOnlineRecheck = () => {
+    if (zaloOnlineRecheckTimer) {
+      clearTimeout(zaloOnlineRecheckTimer);
+    }
+    zaloOnlineRecheckTimer = setTimeout(() => {
+      zaloOnlineRecheckTimer = null;
+      notifyConnectionState();
+    }, 4000);
+  };
 
   window.addEventListener('online', notifyConnectionState);
   window.addEventListener('offline', notifyConnectionState);

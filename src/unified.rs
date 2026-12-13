@@ -127,6 +127,7 @@ struct ThreadClockEntry {
     last_unread_count: u32,
     last_time_label: String,
     last_age_secs: Option<u64>,
+    last_unpinned_index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -293,38 +294,89 @@ impl UnifiedAggregator {
         }
 
         // Update hybrid monotonic event clock for each observed thread.
+        // Compute unpinned_index per service so pinned chats (e.g. Zalo "My Documents" at row 0)
+        // never block real new messages landing right underneath them from being recognized as top.
+        let mut unpinned_cursor: usize = 0;
+        let mut unpinned_entries: Vec<(String, Option<u64>)> = Vec::with_capacity(sanitized.len());
+
         for item in &sanitized {
+            let unpinned_index = if item.pinned {
+                usize::MAX
+            } else {
+                let idx = unpinned_cursor;
+                unpinned_cursor += 1;
+                idx
+            };
+
             let key = (service, item.id.clone());
             let parsed_age_secs = parse_relative_time_age_secs(&item.time_label);
-            let estimated_ms = estimate_timestamp_ms(now_ms, parsed_age_secs, item.native_index);
+            let rank_index = if item.pinned {
+                item.native_index
+            } else {
+                unpinned_index
+            };
+            let estimated_ms = estimate_timestamp_ms(now_ms, parsed_age_secs, rank_index);
+            if !item.pinned {
+                unpinned_entries.push((item.id.clone(), parsed_age_secs));
+            }
 
             match self.clock.get_mut(&key) {
                 Some(entry) => {
                     let is_fresh_age = parsed_age_secs.is_some_and(|age| age <= 180);
-                    let snippet_changed = is_fresh_age
-                        && !item.snippet.is_empty()
-                        && !entry.last_snippet.is_empty()
-                        && item.snippet != entry.last_snippet;
-                    let unread_escalated = is_fresh_age
-                        && ((!entry.last_unread && item.unread)
-                            || (item.unread_count > entry.last_unread_count));
-                    let jumped_to_fresh_top = has_baseline
-                        && item.native_index == 0
-                        && parsed_age_secs.is_some_and(|age| age <= 90)
-                        && entry.last_time_label != item.time_label;
+                    let is_old_thread = parsed_age_secs.is_some_and(|age| age >= 600);
+                    let is_fresh_or_pending_time =
+                        parsed_age_secs.is_none_or(|age| age <= 180);
 
-                    if has_baseline && (snippet_changed || unread_escalated || jumped_to_fresh_top)
-                    {
-                        // Live message event: stamp exact millisecond monotonically.
+                    let snippet_changed =
+                        !item.snippet.is_empty() && item.snippet != entry.last_snippet;
+                    let unread_escalated = (!entry.last_unread && item.unread)
+                        || (item.unread_count > entry.last_unread_count);
+                    let time_changed = entry.last_time_label != item.time_label;
+                    let age_decreased = matches!(
+                        (parsed_age_secs, entry.last_age_secs),
+                        (Some(curr), Some(prev)) if curr < prev
+                    );
+                    let moved_to_top = has_baseline
+                        && !item.pinned
+                        && unpinned_index == 0
+                        && entry.last_unpinned_index > 0
+                        && entry.last_unpinned_index != usize::MAX;
+
+                    let live_top_event = has_baseline
+                        && !is_old_thread
+                        && ((is_fresh_age
+                            && (snippet_changed
+                                || unread_escalated
+                                || (unpinned_index <= 1 && time_changed)))
+                            || (unpinned_index == 0
+                                && is_fresh_or_pending_time
+                                && (snippet_changed || unread_escalated))
+                            || (moved_to_top
+                                && is_fresh_age
+                                && (snippet_changed || unread_escalated || time_changed)));
+
+                    if live_top_event {
+                        // Live message event right now: stamp exact millisecond monotonically.
                         entry.sort_ms = now_ms.max(entry.sort_ms.saturating_add(1));
+                    } else if moved_to_top
+                        && (snippet_changed || unread_escalated || age_decreased)
+                    {
+                        // Thread jumped to #1 while away (e.g. 4–9m ago): place accurately at estimated_ms
+                        // (or now_ms if timestamp is pending/unknown) without jumping ahead of fresher chats.
+                        let target_ms = if parsed_age_secs.is_some() {
+                            estimated_ms
+                        } else {
+                            now_ms
+                        };
+                        entry.sort_ms = target_ms.max(entry.sort_ms.saturating_add(1));
                     } else if let Some(curr_age) = parsed_age_secs {
                         if curr_age >= 600 && entry.sort_ms > estimated_ms.saturating_add(300_000) {
                             // Correct any stale over-fresh baseline once an old timestamp (>=10m) resolves.
                             entry.sort_ms = estimated_ms;
-                        } else if let Some(prev_age) = entry.last_age_secs {
-                            if curr_age + 120 < prev_age {
-                                entry.sort_ms = estimated_ms.max(entry.sort_ms);
-                            }
+                        } else if age_decreased
+                            || (!is_old_thread && (snippet_changed || unread_escalated))
+                        {
+                            entry.sort_ms = estimated_ms.max(entry.sort_ms);
                         }
                     }
 
@@ -333,13 +385,15 @@ impl UnifiedAggregator {
                     entry.last_unread_count = item.unread_count;
                     entry.last_time_label = item.time_label.clone();
                     entry.last_age_secs = parsed_age_secs;
+                    entry.last_unpinned_index = unpinned_index;
                 }
                 None => {
                     let is_live_new_top = has_baseline
-                        && item.native_index < 3
+                        && !item.pinned
+                        && unpinned_index < 3
                         && parsed_age_secs.is_some_and(|age| age <= 180);
                     let sort_ms = if is_live_new_top {
-                        now_ms.saturating_sub(item.native_index as u64)
+                        now_ms.saturating_sub(unpinned_index as u64)
                     } else {
                         estimated_ms
                     };
@@ -352,8 +406,37 @@ impl UnifiedAggregator {
                             last_unread_count: item.unread_count,
                             last_time_label: item.time_label.clone(),
                             last_age_secs: parsed_age_secs,
+                            last_unpinned_index: unpinned_index,
                         },
                     );
+                }
+            }
+        }
+
+        // Enforce monotonic within-service ordering for unpinned threads when timestamps are
+        // compatible (e.g., same "1 giờ" bucket or strictly fresher above older), so Messenger's
+        // and Zalo's native newest-first ordering never drifts out of sync.
+        if unpinned_entries.len() >= 2 {
+            for idx in (0..unpinned_entries.len() - 1).rev() {
+                let (ref hi_id, hi_age) = unpinned_entries[idx];
+                let (ref lo_id, lo_age) = unpinned_entries[idx + 1];
+                let age_compatible = match (hi_age, lo_age) {
+                    (Some(h), Some(l)) => h <= l,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !age_compatible {
+                    continue;
+                }
+                let lo_ms = self
+                    .clock
+                    .get(&(service, lo_id.clone()))
+                    .map(|e| e.sort_ms)
+                    .unwrap_or(0);
+                if let Some(hi_entry) = self.clock.get_mut(&(service, hi_id.clone())) {
+                    if hi_entry.sort_ms <= lo_ms {
+                        hi_entry.sort_ms = lo_ms.saturating_add(1);
+                    }
                 }
             }
         }
@@ -946,5 +1029,120 @@ mod tests {
         let snap = agg.build_snapshot(ServiceId::Messenger, 1, 0);
         let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["Recent", "Hourly", "Old Pinned"]);
+    }
+
+    #[test]
+    fn bumps_new_zalo_message_below_pinned_row_to_unified_top() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        let mut pinned_docs = raw("z-docs", "My Documents", "file.zip", "6 ngày", false);
+        pinned_docs.pinned = true;
+
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![raw("/messages/t/1", "Phan Thanh Tài", "bắt đi ngủ", "25 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                pinned_docs.clone(),
+                raw("z-thao", "Phương Thảo", "Cuộc gọi thoại đến", "1 giờ", false),
+                raw("z-khoa", "KHOA SHOPEE", "Deal cũ", "2 giờ", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        // Muted group KHOA SHOPEE gets a new message and moves to index 1 (right under pinned row 0).
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                pinned_docs,
+                raw("z-khoa", "KHOA SHOPEE", "Deal mới vừa lên", "vài giây", false),
+                raw("z-thao", "Phương Thảo", "Cuộc gọi thoại đến", "1 giờ", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 10_000,
+        );
+
+        let snap = agg.build_snapshot(ServiceId::Zalo, 0, 0);
+        let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["KHOA SHOPEE", "Phan Thanh Tài", "Phương Thảo", "My Documents"]
+        );
+    }
+
+    #[test]
+    fn places_away_new_message_accurately_between_live_and_older_threads() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![
+                raw("/messages/t/1", "Phan Thanh Tài", "bắt đi ngủ", "25 phút", false),
+                raw("/messages/t/2", "Huynh Đệ", "tin cũ", "45 phút", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![raw("z-1", "Phương Thảo", "Alo mới", "1 phút", true)],
+            ServiceFeedStatus::Ready,
+            t0 + 5 * 60_000,
+        );
+
+        // Returning 5m later: Huynh Đệ moved to #1 on Messenger with a 4-minute-old message.
+        // It must jump above Phan Thanh Tài (30 phút) while staying below Phương Thảo (1 phút).
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![
+                raw("/messages/t/2", "Huynh Đệ", "tin mới 4p trước", "4 phút", false),
+                raw("/messages/t/1", "Phan Thanh Tài", "bắt đi ngủ", "30 phút", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 5 * 60_000,
+        );
+
+        let snap = agg.build_snapshot(ServiceId::Messenger, 0, 1);
+        let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Phương Thảo", "Huynh Đệ", "Phan Thanh Tài"]);
+    }
+
+    #[test]
+    fn preserves_within_service_monotonic_order_in_same_time_bucket() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        // Initially B is above A in Messenger.
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![
+                raw("/messages/t/b", "Tung Nguyen", "ok", "1 giờ", false),
+                raw("/messages/t/a", "Phuong Thao", "file", "1 giờ", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        // Later Messenger orders Phuong Thao above Tung Nguyen in the same "1 giờ" bucket.
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![
+                raw("/messages/t/a", "Phuong Thao", "file", "1 giờ", false),
+                raw("/messages/t/b", "Tung Nguyen", "ok", "1 giờ", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 60_000,
+        );
+
+        let snap = agg.build_snapshot(ServiceId::Messenger, 0, 0);
+        let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Phuong Thao", "Tung Nguyen"]);
     }
 }

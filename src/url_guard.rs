@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -147,11 +148,7 @@ pub fn is_chat_page_url(raw: &str) -> bool {
 }
 
 pub fn is_allowed_in_app_url(raw: &str) -> bool {
-    if raw == "about:blank"
-        || raw == "about:srcdoc"
-        || raw.starts_with("blob:")
-        || raw.starts_with("data:")
-    {
+    if raw == "about:blank" || raw == "about:srcdoc" || raw.starts_with("blob:") {
         return true;
     }
     let Ok(parsed) = Url::parse(raw) else {
@@ -245,11 +242,15 @@ pub fn safe_external_url(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = Url::parse(&candidate).ok()?;
-    if parsed.scheme() == "http" || parsed.scheme() == "https" {
-        Some(parsed.to_string())
-    } else {
-        None
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
     }
+    if let Some(host) = parsed.host_str() {
+        if is_trusted_meta_host(host) {
+            return None;
+        }
+    }
+    Some(parsed.to_string())
 }
 
 // --- Zalo URL guards ---
@@ -286,11 +287,7 @@ pub fn is_zalo_infra_url(raw: &str) -> bool {
 }
 
 pub fn is_allowed_zalo_in_app_url(raw: &str) -> bool {
-    if raw == "about:blank"
-        || raw == "about:srcdoc"
-        || raw.starts_with("blob:")
-        || raw.starts_with("data:")
-    {
+    if raw == "about:blank" || raw == "about:srcdoc" || raw.starts_with("blob:") {
         return true;
     }
     let Ok(parsed) = Url::parse(raw) else {
@@ -351,9 +348,9 @@ pub fn is_zalo_download_url(raw: &str) -> bool {
         }
         let has_dl_subdomain = lower_host.contains("dl.")
             || lower_host.contains("-dl.")
-            || lower_host.contains("-zpc.")
+            || lower_host.contains("-zpc")
             || lower_host.contains("-zpg")
-            || lower_host.contains("-zvc.")
+            || lower_host.contains("-zvc")
             || lower_host.contains("file")
             || lower_host.contains("f-zalo");
         let has_dl_hint = lower_path.contains("download")
@@ -441,7 +438,7 @@ pub fn is_service_trusted_origin(service: ServiceId, raw_uri: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_uri) else {
         return false;
     };
-    if !is_http_scheme(&parsed) {
+    if parsed.scheme() != "https" {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -457,9 +454,25 @@ pub fn is_trusted_page_url(service: ServiceId, raw: &str) -> bool {
     is_service_trusted_origin(service, raw)
 }
 
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
 /// Sanitizes an untrusted `suggestedFilename` from WKWebView and anchors it safely
-/// inside `downloads_dir` with `(1)`, `(2)` collision avoidance.
-pub fn sanitize_download_path(downloads_dir: &Path, raw_suggested_name: &str) -> PathBuf {
+/// inside `downloads_dir` with `(1)`, `(2)` collision avoidance, macOS `:` replacement,
+/// APFS 255-byte UTF-8 clamping, and in-flight concurrent download reservation avoidance.
+pub fn sanitize_download_path_with_reserved(
+    downloads_dir: &Path,
+    raw_suggested_name: &str,
+    reserved: &HashSet<PathBuf>,
+) -> PathBuf {
     let last_segment = raw_suggested_name
         .rsplit(['/', '\\'])
         .next()
@@ -469,37 +482,56 @@ pub fn sanitize_download_path(downloads_dir: &Path, raw_suggested_name: &str) ->
     let cleaned: String = last_segment
         .chars()
         .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
+        .map(|c| if c == ':' { '-' } else { c })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
 
-    let safe_name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let raw_safe = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "download".to_string()
     } else {
         trimmed.to_string()
     };
+
+    let (raw_stem, raw_ext) = match raw_safe.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 24 => {
+            (s.to_string(), format!(".{e}"))
+        }
+        _ => (raw_safe, String::new()),
+    };
+
+    // Keep total filename comfortably under APFS's 255-byte UTF-8 limit even with " (10000)" suffix.
+    let max_stem_bytes = 220usize.saturating_sub(raw_ext.len());
+    let clamped_stem = truncate_utf8_bytes(&raw_stem, max_stem_bytes).trim();
+    let stem = if clamped_stem.is_empty() {
+        "download".to_string()
+    } else {
+        clamped_stem.to_string()
+    };
+    let ext = raw_ext;
+    let safe_name = format!("{stem}{ext}");
 
     let mut candidate = downloads_dir.join(&safe_name);
     if !candidate.starts_with(downloads_dir) {
         candidate = downloads_dir.join("download");
     }
 
-    if !candidate.exists() {
+    if !candidate.exists() && !reserved.contains(&candidate) {
         return candidate;
     }
-
-    let (stem, ext) = match safe_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), format!(".{e}")),
-        _ => (safe_name.clone(), String::new()),
-    };
 
     let mut counter: u32 = 1;
     loop {
         let numbered = downloads_dir.join(format!("{stem} ({counter}){ext}"));
-        if !numbered.exists() || counter >= 10_000 {
+        if (!numbered.exists() && !reserved.contains(&numbered)) || counter >= 10_000 {
             return numbered;
         }
         counter += 1;
     }
+}
+
+pub fn sanitize_download_path(downloads_dir: &Path, raw_suggested_name: &str) -> PathBuf {
+    let empty = HashSet::new();
+    sanitize_download_path_with_reserved(downloads_dir, raw_suggested_name, &empty)
 }
 
 #[cfg(test)]
@@ -512,7 +544,6 @@ mod tests {
             "about:blank",
             "about:srcdoc",
             "blob:https://www.facebook.com/1234",
-            "data:text/plain;base64,SGVsbG8=",
             "https://www.facebook.com/messages/",
             "https://www.facebook.com/messages/t/12345",
             "https://www.facebook.com/e2ee/t/999",
@@ -634,10 +665,18 @@ mod tests {
             "https://b-f10-zpc.zdn.vn/123456/hopdong.pdf"
         ));
         assert!(is_zalo_download_url(
+            "https://f1-zpcloud.zdn.vn/123456/hoadon.pdf"
+        ));
+        assert!(is_zalo_download_url(
             "https://f48-zpg-r.zdn.vn/123456/photo.jpg"
         ));
         assert!(is_zalo_download_url(
-            "https://v1-zvc.zdn.vn/123456/clip.mp4"
+            "https://v1-zvc-r.zdn.vn/123456/clip.mp4"
+        ));
+        assert!(!is_allowed_zalo_in_app_url("data:text/html,<script>alert(1)</script>"));
+        assert!(is_allowed_download_url(
+            ServiceId::Zalo,
+            "data:image/png;base64,iVBORw0KGgo="
         ));
         assert!(!is_zalo_download_url(
             "https://stc-chat.zdn.vn/assets/app.js"
@@ -702,15 +741,36 @@ mod tests {
         assert_eq!(safe_external_url(infra_wrapped), None);
 
         assert_eq!(safe_external_url("javascript:alert(1)"), None);
+        assert_eq!(
+            safe_external_url("https://www.facebook.com/messages/t/12345"),
+            None
+        );
+        assert_eq!(
+            safe_external_url("https://www.messenger.com/t/12345"),
+            None
+        );
     }
 
     #[test]
     fn rejects_non_http_schemes_in_guards_and_origins() {
+        assert!(!is_allowed_in_app_url("data:text/html,<h1>Fake Login</h1>"));
+        assert!(is_allowed_download_url(
+            ServiceId::Messenger,
+            "data:text/plain;base64,SGVsbG8="
+        ));
         assert!(!is_allowed_in_app_url("file://www.facebook.com/messages/x"));
         assert!(!is_allowed_in_app_url("smb://www.facebook.com/messages/x"));
         assert!(!is_meta_infra_url("file://www.fbsbx.com/x"));
         assert!(!is_call_popup_url("file://www.facebook.com/groupcall/123"));
         assert!(!is_zalo_call_popup_url("file://call.zalo.me/room/1"));
+        assert!(!is_service_trusted_origin(
+            ServiceId::Messenger,
+            "http://www.facebook.com/messages/"
+        ));
+        assert!(!is_service_trusted_origin(
+            ServiceId::Zalo,
+            "http://chat.zalo.me/"
+        ));
         assert!(!is_service_trusted_origin(
             ServiceId::Messenger,
             "file://www.facebook.com/messages/"
@@ -747,6 +807,25 @@ mod tests {
 
         let p5 = sanitize_download_path(&tmp, "evil\\..\\secret.txt\0");
         assert_eq!(p5, tmp.join("secret.txt"));
+
+        // macOS ':' replacement
+        let p6 = sanitize_download_path(&tmp, "anh_23:59:01.jpg");
+        assert_eq!(p6, tmp.join("anh_23-59-01.jpg"));
+
+        // Long Vietnamese UTF-8 filename stays under APFS 255-byte limit cleanly
+        let long_vi = format!("{}.pdf", "Hồ_sơ_kế_toán_".repeat(20));
+        let p7 = sanitize_download_path(&tmp, &long_vi);
+        let p7_name = p7.file_name().unwrap().to_str().unwrap();
+        assert!(p7_name.ends_with(".pdf"));
+        assert!(p7_name.len() <= 230);
+
+        // Concurrent reservation avoids duplicate path before first file hits disk
+        let mut reserved = HashSet::new();
+        let r1 = sanitize_download_path_with_reserved(&tmp, "photo.jpg", &reserved);
+        assert_eq!(r1, tmp.join("photo.jpg"));
+        reserved.insert(r1);
+        let r2 = sanitize_download_path_with_reserved(&tmp, "photo.jpg", &reserved);
+        assert_eq!(r2, tmp.join("photo (1).jpg"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

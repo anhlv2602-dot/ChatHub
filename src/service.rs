@@ -64,6 +64,9 @@ impl ServiceId {
                     || lower.ends_with(".facebook.com")
                     || lower == "messenger.com"
                     || lower.ends_with(".messenger.com")
+                    || lower == "meta.com"
+                    || lower.ends_with(".meta.com")
+                    || lower == "accountscenter.instagram.com"
                     || lower == "fbsbx.com"
                     || lower.ends_with(".fbsbx.com")
                     || lower == "fbcdn.net"
@@ -109,9 +112,12 @@ mod tests {
     #[test]
     fn domain_records_do_not_overlap() {
         assert!(ServiceId::Messenger.matches_data_record_domain("facebook.com"));
+        assert!(ServiceId::Messenger.matches_data_record_domain("auth.meta.com"));
+        assert!(ServiceId::Messenger.matches_data_record_domain("accountscenter.instagram.com"));
         assert!(!ServiceId::Messenger.matches_data_record_domain("chat.zalo.me"));
         assert!(ServiceId::Zalo.matches_data_record_domain("chat.zalo.me"));
         assert!(ServiceId::Zalo.matches_data_record_domain("id.zalo.me"));
         assert!(!ServiceId::Zalo.matches_data_record_domain("www.facebook.com"));
+        assert!(!ServiceId::Zalo.matches_data_record_domain("auth.meta.com"));
     }
 }
