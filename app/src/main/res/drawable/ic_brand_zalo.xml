@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <!-- Exact ChatHub macOS topbar.html / unified.html Zalo icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#14000000"
+        android:strokeWidth="1.6"
+        android:pathData="M50,3.5C80.8,3.5 96.5,19.2 96.5,50C96.5,80.8 80.8,96.5 50,96.5C19.2,96.5 3.5,80.8 3.5,50C3.5,19.2 19.2,3.5 50,3.5Z" />
+    <path
+        android:fillColor="#0068FF"
+        android:pathData="M25.6,8.2C10.8,16.0 3.5,30.8 3.5,50C3.5,80.8 19.2,96.5 50,96.5C70.6,96.5 84.8,89.6 91.2,76.2C82.4,85.4 69.8,89.6 55.6,89.6C44.8,89.6 36.8,87.2 30.8,82.8C26.2,84.8 21.8,85.6 17.6,85.4C20.4,81.6 21.6,78.1 21.8,74.4C15.0,66.0 11.6,55.6 11.6,43.4C11.6,27.6 16.4,15.6 25.6,8.2Z" />
+    <path
+        android:fillColor="#0068FF"
+        android:pathData="M24.2,36.2H42.3V39.2C42.3,40.1 42.0,40.9 41.4,41.7L29.6,54.6H42.5V57.5C42.5,58.2 42.0,58.7 41.2,58.7H23.6V56.0C23.6,55.1 23.9,54.3 24.5,53.6L36.5,40.3H24.2V36.2Z" />
+    <path
+        android:fillColor="#0068FF"
+        android:fillType="evenOdd"
+        android:pathData="M61.8,41.5V57.6C61.8,58.2 61.3,58.7 60.6,58.7H57.8V56.4C56.4,58.0 54.3,59.0 51.8,59.0C47.0,59.0 43.4,55.2 43.4,50.1C43.4,45.0 47.0,41.2 51.8,41.2C54.3,41.2 56.4,42.2 57.8,43.8V41.5H61.8ZM52.6,44.9C49.7,44.9 47.6,47.1 47.6,50.1C47.6,53.1 49.7,55.3 52.6,55.3C55.5,55.3 57.7,53.1 57.7,50.1C57.7,47.1 55.5,44.9 52.6,44.9Z" />
+    <path
+        android:fillColor="#0068FF"
+        android:pathData="M64.7,36.0H68.8V57.6C68.8,58.2 68.3,58.7 67.6,58.7H64.7V36.0Z" />
+    <path
+        android:fillColor="#0068FF"
+        android:fillType="evenOdd"
+        android:pathData="M80.4,41.2C85.5,41.2 89.4,45.0 89.4,50.1C89.4,55.2 85.5,59.0 80.4,59.0C75.3,59.0 71.4,55.2 71.4,50.1C71.4,45.0 75.3,41.2 80.4,41.2ZM80.4,44.9C77.5,44.9 75.5,47.1 75.5,50.1C75.5,53.1 77.5,55.3 80.4,55.3C83.3,55.3 85.3,53.1 85.3,50.1C85.3,47.1 83.3,44.9 80.4,44.9Z" />
+</vector>
