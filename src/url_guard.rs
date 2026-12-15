@@ -50,6 +50,14 @@ fn is_http_scheme(parsed: &Url) -> bool {
     parsed.scheme() == "http" || parsed.scheme() == "https"
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == domain
+        || (lower.len() > domain.len()
+            && lower.ends_with(domain)
+            && lower.as_bytes()[lower.len() - domain.len() - 1] == b'.')
+}
+
 fn path_matches_any(path: &str, prefixes: &[&str]) -> bool {
     let lower = path.to_ascii_lowercase();
     prefixes.iter().any(|prefix| {
@@ -455,6 +463,58 @@ pub fn is_service_trusted_origin(service: ServiceId, raw_uri: &str) -> bool {
 
 pub fn is_trusted_page_url(service: ServiceId, raw: &str) -> bool {
     is_service_trusted_origin(service, raw)
+}
+
+/// Strict allowlist for remote `https://` image URLs fetched via `WKDownload` into the
+/// isolated image preview cache. Blocks plaintext HTTP, non-HTTP schemes, userinfo,
+/// redirect shims, and untrusted third-party domains.
+pub fn is_allowed_image_preview_url(service: ServiceId, raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if is_redirect_shim_host(host) {
+        return false;
+    }
+
+    match service {
+        ServiceId::Messenger => {
+            if host_matches_domain(host, "fbcdn.net") {
+                let lower_path = parsed.path().to_ascii_lowercase();
+                if lower_path.contains("/rsrc.php") {
+                    return false;
+                }
+                return true;
+            }
+            if host_matches_domain(host, "facebook.com") {
+                let lower_path = parsed.path().to_ascii_lowercase();
+                if lower_path == "/l.php"
+                    || lower_path.starts_with("/l.php/")
+                    || lower_path == "/flx/warn"
+                    || lower_path.starts_with("/flx/warn/")
+                {
+                    return false;
+                }
+                return true;
+            }
+            host_matches_domain(host, "fbsbx.com")
+        }
+        ServiceId::Zalo => {
+            host_matches_domain(host, "zadn.vn")
+                || host_matches_domain(host, "zdn.vn")
+                || host_matches_domain(host, "zalo.cloud")
+                || host_matches_domain(host, "zaloapp.com")
+                || host_matches_domain(host, "zalo.me")
+        }
+    }
 }
 
 fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
@@ -867,6 +927,77 @@ mod tests {
             assert!(
                 !is_allowed_subframe_url(ServiceId::Messenger, url),
                 "expected subframe blocked: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_strict_image_preview_url_allowlist() {
+        let messenger_ok = [
+            "https://scontent.fsgn5-2.fna.fbcdn.net/v/t1.15752-9/photo.jpg?oh=abc&oe=123",
+            "https://external.fsgn5-1.fna.fbcdn.net/emg1/v/t13/pic.png",
+            "https://cdn.fbsbx.com/v/t59.2708-21/image.png",
+            "https://lookaside.fbsbx.com/messenger_media/?attachment_id=999",
+            "https://www.facebook.com/messenger_media/?attachment_id=999",
+        ];
+        for url in messenger_ok {
+            assert!(
+                is_allowed_image_preview_url(ServiceId::Messenger, url),
+                "expected messenger image allowed: {url}"
+            );
+            assert!(
+                !is_allowed_image_preview_url(ServiceId::Zalo, url),
+                "expected cross-service messenger image blocked for zalo: {url}"
+            );
+        }
+
+        let zalo_ok = [
+            "https://f48-zpg-r.zdn.vn/123456/photo.jpg",
+            "https://s120-ava-talk.zadn.vn/media/pic.webp",
+            "https://f1-zpcloud.zdn.vn/123456/img.png",
+            "https://media.zalo.cloud/file/pic.jpg",
+            "https://chat.zalo.me/img/pic.png",
+            "https://dl.zaloapp.com/img/pic.jpg",
+        ];
+        for url in zalo_ok {
+            assert!(
+                is_allowed_image_preview_url(ServiceId::Zalo, url),
+                "expected zalo image allowed: {url}"
+            );
+            assert!(
+                !is_allowed_image_preview_url(ServiceId::Messenger, url),
+                "expected cross-service zalo image blocked for messenger: {url}"
+            );
+        }
+
+        let blocked_all = [
+            "http://scontent.fsgn5-2.fna.fbcdn.net/v/photo.jpg",
+            "http://f48-zpg-r.zdn.vn/photo.jpg",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "blob:https://www.facebook.com/1234",
+            "https://l.facebook.com/l.php?u=https%3A%2F%2Fevil.com%2Fa.jpg",
+            "https://lm.facebook.com/l.php?u=https%3A%2F%2Fevil.com%2Fa.jpg",
+            "https://fbcdn.net.evil.com/photo.jpg",
+            "https://evilfbcdn.net/photo.jpg",
+            "https://zdn.vn.evil.com/photo.jpg",
+            "https://myzalo.me/photo.jpg",
+            "https://user:pass@scontent.fbcdn.net/photo.jpg",
+            "https://user@f48-zpg-r.zdn.vn/photo.jpg",
+            "https://static.xx.fbcdn.net/rsrc.php/v3/ab/r/script.js",
+            "https://www.facebook.com/l.php?u=https%3A%2F%2Fevil.com%2Fa.jpg",
+            "https://www.facebook.com/flx/warn/?u=https%3A%2F%2Fevil.com%2Fa.jpg",
+            "https://example.com/photo.jpg",
+        ];
+        for url in blocked_all {
+            assert!(
+                !is_allowed_image_preview_url(ServiceId::Messenger, url),
+                "expected blocked for messenger: {url}"
+            );
+            assert!(
+                !is_allowed_image_preview_url(ServiceId::Zalo, url),
+                "expected blocked for zalo: {url}"
             );
         }
     }

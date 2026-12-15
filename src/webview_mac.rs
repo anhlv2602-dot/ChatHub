@@ -3,7 +3,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::service::ServiceId;
 use crate::url_guard::sanitize_download_path_with_reserved;
+
+#[derive(Debug, Clone)]
+pub struct PreviewDownloadResult {
+    pub request_id: u64,
+    pub service: ServiceId,
+    pub temp_path: PathBuf,
+    pub title_hint: Option<String>,
+    pub success: bool,
+}
+
+pub type PreviewDownloadCompleteCallback = Box<dyn Fn(PreviewDownloadResult) + 'static>;
 
 const DOWNLOAD_RESERVATION_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -62,20 +74,24 @@ mod macos {
         NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSError, NSNotification,
-        NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSProcessInfo, NSString, NSURL,
-        NSURLRequest, NSURLResponse,
+        MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSError, NSHTTPURLResponse,
+        NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSProcessInfo,
+        NSString, NSURL, NSURLRequest, NSURLResponse,
     };
     use objc2_web_kit::{
-        WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction,
+        WKDownload, WKDownloadDelegate, WKDownloadRedirectPolicy, WKNavigation, WKNavigationAction,
         WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
         WKNavigationResponsePolicy, WKWebView, WKWebsiteDataRecord, WKWebsiteDataStore,
     };
     use wry::WebViewExtMacOS;
 
-    use super::{release_download_destination, reserve_download_destination};
+    use super::{
+        release_download_destination, reserve_download_destination,
+        PreviewDownloadCompleteCallback, PreviewDownloadResult,
+    };
+    use crate::image_viewer::MAX_HTTP_IMAGE_BYTES;
     use crate::service::ServiceId;
-    use crate::url_guard::is_allowed_subframe_url;
+    use crate::url_guard::{is_allowed_image_preview_url, is_allowed_subframe_url};
 
     pub type NavFailureCallback = Box<dyn Fn(ServiceId, bool, isize, String) + 'static>;
     pub type DownloadCompleteCallback = Box<dyn Fn(ServiceId, Option<String>, bool) + 'static>;
@@ -92,10 +108,24 @@ mod macos {
         false
     }
 
+    enum DownloadTask {
+        UserDownload {
+            label: String,
+            dest: std::path::PathBuf,
+        },
+        PreviewImage {
+            request_id: u64,
+            service: ServiceId,
+            dest_tmp: std::path::PathBuf,
+            title_hint: Option<String>,
+        },
+    }
+
     pub struct ChatHubDownloadDelegateIvars {
         service: ServiceId,
         on_complete: DownloadCompleteCallback,
-        destinations: RefCell<HashMap<usize, (String, std::path::PathBuf)>>,
+        on_preview_complete: PreviewDownloadCompleteCallback,
+        tasks: RefCell<HashMap<usize, DownloadTask>>,
     }
 
     define_class!(
@@ -107,25 +137,84 @@ mod macos {
         unsafe impl NSObjectProtocol for ChatHubDownloadDelegate {}
 
         unsafe impl WKDownloadDelegate for ChatHubDownloadDelegate {
+            #[unsafe(method(download:willPerformHTTPRedirection:newRequest:decisionHandler:))]
+            unsafe fn download_will_perform_http_redirection(
+                &self,
+                download: &WKDownload,
+                _response: &NSHTTPURLResponse,
+                request: &NSURLRequest,
+                decision_handler: &DynBlock<dyn Fn(WKDownloadRedirectPolicy)>,
+            ) {
+                let key = (download as *const WKDownload) as usize;
+                let preview_service = match self.ivars().tasks.borrow().get(&key) {
+                    Some(DownloadTask::PreviewImage { service, .. }) => Some(*service),
+                    _ => None,
+                };
+                if let Some(service) = preview_service {
+                    let allowed = request
+                        .URL()
+                        .and_then(|u| u.absoluteString())
+                        .is_some_and(|s| is_allowed_image_preview_url(service, &s.to_string()));
+                    let policy = if allowed {
+                        WKDownloadRedirectPolicy::Allow
+                    } else {
+                        WKDownloadRedirectPolicy::Cancel
+                    };
+                    decision_handler.call((policy,));
+                    return;
+                }
+                decision_handler.call((WKDownloadRedirectPolicy::Allow,));
+            }
+
             #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
             unsafe fn download_decide_destination(
                 &self,
                 download: &WKDownload,
-                _response: &NSURLResponse,
+                response: &NSURLResponse,
                 suggested_filename: &NSString,
                 completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
             ) {
+                let key = (download as *const WKDownload) as usize;
+                let preview_info = match self.ivars().tasks.borrow().get(&key) {
+                    Some(DownloadTask::PreviewImage {
+                        service, dest_tmp, ..
+                    }) => Some((*service, dest_tmp.clone())),
+                    _ => None,
+                };
+
+                if let Some((service, dest_tmp)) = preview_info {
+                    let expected_len = response.expectedContentLength();
+                    let size_ok = expected_len <= (MAX_HTTP_IMAGE_BYTES as i64);
+                    let url_ok = response
+                        .URL()
+                        .and_then(|u| u.absoluteString())
+                        .is_some_and(|s| is_allowed_image_preview_url(service, &s.to_string()));
+                    if !size_ok || !url_ok {
+                        completion_handler.call((std::ptr::null_mut(),));
+                        return;
+                    }
+                    if let Some(parent) = dest_tmp.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let path_str = NSString::from_str(&dest_tmp.to_string_lossy());
+                    let ns_url = NSURL::fileURLWithPath_isDirectory(&path_str, false);
+                    completion_handler.call((Retained::as_ptr(&ns_url) as *mut NSURL,));
+                    return;
+                }
+
                 let dest = reserve_download_destination(&suggested_filename.to_string());
                 let file_label = dest
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("download")
                     .to_string();
-                let key = (download as *const WKDownload) as usize;
-                self.ivars()
-                    .destinations
-                    .borrow_mut()
-                    .insert(key, (file_label, dest.clone()));
+                self.ivars().tasks.borrow_mut().insert(
+                    key,
+                    DownloadTask::UserDownload {
+                        label: file_label,
+                        dest: dest.clone(),
+                    },
+                );
 
                 let path_str = NSString::from_str(&dest.display().to_string());
                 let ns_url = NSURL::fileURLWithPath_isDirectory(&path_str, false);
@@ -135,12 +224,30 @@ mod macos {
             #[unsafe(method(downloadDidFinish:))]
             unsafe fn download_did_finish(&self, download: &WKDownload) {
                 let key = (download as *const WKDownload) as usize;
-                let entry = self.ivars().destinations.borrow_mut().remove(&key);
-                let file_label = entry.map(|(label, path)| {
-                    release_download_destination(&path);
-                    label
-                });
-                (self.ivars().on_complete)(self.ivars().service, file_label, true);
+                let task = self.ivars().tasks.borrow_mut().remove(&key);
+                match task {
+                    Some(DownloadTask::PreviewImage {
+                        request_id,
+                        service,
+                        dest_tmp,
+                        title_hint,
+                    }) => {
+                        (self.ivars().on_preview_complete)(PreviewDownloadResult {
+                            request_id,
+                            service,
+                            temp_path: dest_tmp,
+                            title_hint,
+                            success: true,
+                        });
+                    }
+                    Some(DownloadTask::UserDownload { label, dest }) => {
+                        release_download_destination(&dest);
+                        (self.ivars().on_complete)(self.ivars().service, Some(label), true);
+                    }
+                    None => {
+                        (self.ivars().on_complete)(self.ivars().service, None, true);
+                    }
+                }
             }
 
             #[unsafe(method(download:didFailWithError:resumeData:))]
@@ -151,12 +258,30 @@ mod macos {
                 _resume_data: Option<&NSData>,
             ) {
                 let key = (download as *const WKDownload) as usize;
-                let entry = self.ivars().destinations.borrow_mut().remove(&key);
-                let file_label = entry.map(|(label, path)| {
-                    release_download_destination(&path);
-                    label
-                });
-                (self.ivars().on_complete)(self.ivars().service, file_label, false);
+                let task = self.ivars().tasks.borrow_mut().remove(&key);
+                match task {
+                    Some(DownloadTask::PreviewImage {
+                        request_id,
+                        service,
+                        dest_tmp,
+                        title_hint,
+                    }) => {
+                        (self.ivars().on_preview_complete)(PreviewDownloadResult {
+                            request_id,
+                            service,
+                            temp_path: dest_tmp,
+                            title_hint,
+                            success: false,
+                        });
+                    }
+                    Some(DownloadTask::UserDownload { label, dest }) => {
+                        release_download_destination(&dest);
+                        (self.ivars().on_complete)(self.ivars().service, Some(label), false);
+                    }
+                    None => {
+                        (self.ivars().on_complete)(self.ivars().service, None, false);
+                    }
+                }
             }
         }
     );
@@ -165,6 +290,7 @@ mod macos {
         fn new(
             service: ServiceId,
             on_complete: DownloadCompleteCallback,
+            on_preview_complete: PreviewDownloadCompleteCallback,
             mtm: MainThreadMarker,
         ) -> Retained<Self> {
             let this = mtm
@@ -172,8 +298,11 @@ mod macos {
                 .set_ivars(ChatHubDownloadDelegateIvars {
                     service,
                     on_complete,
-                    destinations: RefCell::new(HashMap::new()),
+                    on_preview_complete,
+                    tasks: RefCell::new(HashMap::new()),
                 });
+            // SAFETY: `this` is freshly allocated on the main thread with initialized ivars
+            // and super-initialized via `NSObject::init`.
             unsafe { msg_send![super(this), init] }
         }
     }
@@ -384,6 +513,7 @@ mod macos {
         service: ServiceId,
         on_failure: NavFailureCallback,
         on_download_complete: DownloadCompleteCallback,
+        on_preview_download_complete: PreviewDownloadCompleteCallback,
     ) -> Option<ServiceWebViewHandles> {
         let mtm = MainThreadMarker::new()?;
         let wk = webview.webview();
@@ -407,12 +537,73 @@ mod macos {
             }
         };
 
-        let download_delegate = ChatHubDownloadDelegate::new(service, on_download_complete, mtm);
+        let download_delegate = ChatHubDownloadDelegate::new(
+            service,
+            on_download_complete,
+            on_preview_download_complete,
+            mtm,
+        );
 
         Some(ServiceWebViewHandles {
             _nav_delegate: nav_delegate,
             download_delegate,
         })
+    }
+
+    /// Starts an authenticated in-session WKDownload into the isolated preview cache directory
+    /// without touching `~/Downloads` or triggering user download tooltips.
+    pub fn start_preview_download_url(
+        webview: &wry::WebView,
+        handles: Option<&ServiceWebViewHandles>,
+        request_id: u64,
+        service: ServiceId,
+        url: &str,
+        dest_tmp: std::path::PathBuf,
+        title_hint: Option<String>,
+    ) -> bool {
+        let Some(handles) = handles else {
+            return false;
+        };
+        if !is_allowed_image_preview_url(service, url) {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let url_str = NSString::from_str(parsed.as_str());
+        let Some(ns_url) = NSURL::URLWithString(&url_str) else {
+            return false;
+        };
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let wk = webview.webview();
+        let delegate_ref = handles.download_delegate.clone();
+
+        let completion = RcBlock::new(move |download_ptr: NonNull<WKDownload>| {
+            // SAFETY: WebKit invokes this completion handler on the main thread with a valid
+            // non-null `WKDownload`; we register `PreviewImage` before setting the delegate so
+            // redirect and destination callbacks always classify this download accurately.
+            unsafe {
+                let download = download_ptr.as_ref();
+                let key = (download as *const WKDownload) as usize;
+                delegate_ref.ivars().tasks.borrow_mut().insert(
+                    key,
+                    DownloadTask::PreviewImage {
+                        request_id,
+                        service,
+                        dest_tmp: dest_tmp.clone(),
+                        title_hint: title_hint.clone(),
+                    },
+                );
+                let proto = ProtocolObject::from_ref(&*delegate_ref);
+                download.setDelegate(Some(proto));
+            }
+        });
+
+        // SAFETY: `request` and `completion` are valid Objective-C objects on the main thread.
+        unsafe {
+            wk.startDownloadUsingRequest_completionHandler(&request, &completion);
+        }
+        true
     }
 
     /// Starts an authenticated in-session WKDownload without navigating the main chat webview away.
@@ -660,6 +851,7 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod fallback {
+    use super::PreviewDownloadCompleteCallback;
     use crate::service::ServiceId;
 
     pub type NavFailureCallback = Box<dyn Fn(ServiceId, bool, isize, String) + 'static>;
@@ -672,6 +864,7 @@ mod fallback {
         _service: ServiceId,
         _on_failure: NavFailureCallback,
         _on_download_complete: DownloadCompleteCallback,
+        _on_preview_download_complete: PreviewDownloadCompleteCallback,
     ) -> Option<ServiceWebViewHandles> {
         None
     }
@@ -680,6 +873,18 @@ mod fallback {
         _webview: &wry::WebView,
         _handles: Option<&ServiceWebViewHandles>,
         _url: &str,
+    ) -> bool {
+        false
+    }
+
+    pub fn start_preview_download_url(
+        _webview: &wry::WebView,
+        _handles: Option<&ServiceWebViewHandles>,
+        _request_id: u64,
+        _service: ServiceId,
+        _url: &str,
+        _dest_tmp: std::path::PathBuf,
+        _title_hint: Option<String>,
     ) -> bool {
         false
     }

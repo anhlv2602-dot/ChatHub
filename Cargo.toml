@@ -39,7 +39,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSURLRequest",
     "NSURLResponse",
 ] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSToolbar", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSImage", "NSPasteboard", "NSToolbar", "NSWindow", "NSWorkspace"] }
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
     "std",
     "bitflags",

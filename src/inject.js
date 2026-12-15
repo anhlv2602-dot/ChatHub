@@ -2810,6 +2810,7 @@
         scheduleUnifiedScrape(450);
         checkMessengerOverlayYield();
       }
+      scheduleMessengerLightboxDetachSync([80, 280]);
     }
   }
 
@@ -2855,11 +2856,581 @@
     return result;
   };
 
-  // Capture-phase click guard for non-chat Facebook links, explicit external links,
-  // and lightweight header-button clicks (catches Messenger's native `(i)` toggle).
+  // ---------------------------------------------------------------------------
+  // Detached Image Viewer (PA 3+): 7-Gate Click Hook + Native Lightbox Detach
+  // ---------------------------------------------------------------------------
+  const MAX_PREVIEW_BLOB_BYTES = 20 * 1024 * 1024;
+  const MSG_DETACH_BTN_ID = 'chathub-detach-lightbox-btn';
+  const MSG_GENERIC_ALT_RE =
+    /^(?:ảnh|image|photo|picture|no\s+photo\s+description\s+available|không\s+có\s+mô\s+tả\s+ảnh|có\s+thể\s+là\s+hình\s+ảnh.*|may\s+be\s+an\s+image\s+of.*)$/i;
+  const MSG_DURATION_TEXT_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+  const MSG_TIMESTAMP_HINT_RE =
+    /(?:sendtime|send-time|card-send-time|message-time|timestamp|time-stamp|msg-time)/i;
+  const MSG_VIDEO_PLAY_LABEL_RE =
+    /\b(?:play(?:\s+video)?|watch\s+video|video\s+player|reel)\b|phát\s*(?:video|lại)|xem\s+video/i;
+  const MSG_OVERLAY_CTRL_LABEL_RE =
+    /(?:\b(?:play|forward|share|react|reply|download|delete|close|more|menu|pin|unsend|edit)\b|phát\s*(?:video|lại)|chuyển\s*tiếp|chia\s*sẻ|bày\s*tỏ|trả\s*lời|tải\s*xuống|xóa|đóng|tùy\s*chọn|ghim|thu\s*hồi|chỉnh\s*sửa)/i;
+  const MSG_STICKER_HINT_RE =
+    /(?:emoji\.php|\/images\/emoji|\/stickers?\/|giphy\.com|tenor\.com|\.gif(?:\?|$))/i;
+  const MSG_STICKER_LABEL_RE =
+    /\b(?:sticker|nhãn\s*dán|emoji|gif|biểu\s*tượng\s*cảm\s*xúc)\b/i;
+
+  function isEditableTarget(el) {
+    if (!(el instanceof Element)) return false;
+    return Boolean(
+      el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]')
+    );
+  }
+
+  function isAllowedMessengerPreviewUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl, window.location.href);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    const host = (parsed.hostname || '').toLowerCase();
+    if (!host || isRedirectShimHost(host)) return false;
+    if (host === 'fbcdn.net' || host.endsWith('.fbcdn.net')) {
+      return !parsed.pathname.toLowerCase().includes('/rsrc.php');
+    }
+    return (
+      host === 'fbsbx.com' ||
+      host.endsWith('.fbsbx.com') ||
+      host === 'facebook.com' ||
+      host.endsWith('.facebook.com')
+    );
+  }
+
+  function pickBestImageSrc(img) {
+    if (!(img instanceof HTMLImageElement)) return '';
+    let bestUrl = '';
+    let bestScore = -1;
+    const srcset = (img.getAttribute('srcset') || '').trim();
+    if (srcset) {
+      const candidates = srcset.split(/,\s+(?=(?:https?:|blob:|data:|\/))/i);
+      for (let i = 0; i < candidates.length; i += 1) {
+        const parts = candidates[i].trim().split(/\s+/);
+        const rawCandidate = parts[0] || '';
+        if (!rawCandidate) continue;
+        const descriptor = parts[1] || '';
+        let score = 0;
+        if (descriptor.endsWith('w')) {
+          score = parseFloat(descriptor) || 0;
+        } else if (descriptor.endsWith('x')) {
+          score = (parseFloat(descriptor) || 1) * 1000;
+        }
+        if (score >= bestScore) {
+          bestScore = score;
+          bestUrl = rawCandidate;
+        }
+      }
+    }
+    const chosen = bestUrl || img.currentSrc || img.getAttribute('src') || '';
+    if (!chosen) return '';
+    if (chosen.startsWith('blob:') || chosen.startsWith('data:')) {
+      return chosen;
+    }
+    try {
+      return new URL(chosen, window.location.href).toString();
+    } catch {
+      return '';
+    }
+  }
+
+  function extractImageTitleHint(img) {
+    const rawAlt = (img.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+    if (rawAlt && rawAlt.length <= 64 && !MSG_GENERIC_ALT_RE.test(rawAlt)) {
+      return rawAlt;
+    }
+    return undefined;
+  }
+
+  function dispatchMessengerImagePreview(img) {
+    const src = pickBestImageSrc(img);
+    if (!src) return false;
+    const title = extractImageTitleHint(img);
+
+    if (src.startsWith('data:image/')) {
+      if (/^data:image\/svg/i.test(src)) return false;
+      const idx = src.indexOf(';base64,');
+      if (idx < 0) return false;
+      const b64 = src.slice(idx + 8);
+      if (!b64 || b64.length * 0.75 > MAX_PREVIEW_BLOB_BYTES) return false;
+      sendIpc({ action: 'open_image_preview', data_base64: b64, title });
+      return true;
+    }
+
+    if (src.startsWith('blob:')) {
+      fetch(src)
+        .then((res) => res.blob())
+        .then((blob) => {
+          if (!blob || blob.size <= 0 || blob.size > MAX_PREVIEW_BLOB_BYTES) return;
+          if (blob.type && /svg/i.test(blob.type)) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const idx = result.indexOf(';base64,');
+            if (idx < 0) return;
+            const b64 = result.slice(idx + 8);
+            if (b64) {
+              sendIpc({ action: 'open_image_preview', data_base64: b64, title });
+            }
+          };
+          reader.readAsDataURL(blob);
+        })
+        .catch(() => {});
+      return true;
+    }
+
+    if (src.startsWith('https://') && isAllowedMessengerPreviewUrl(src)) {
+      sendIpc({ action: 'open_image_preview', url: src, title });
+      return true;
+    }
+    return false;
+  }
+
+  function isSmallOverlayControl(el) {
+    if (!(el instanceof Element)) return false;
+    const ctrl = el.closest('button, [role="button"], [role="menuitem"]');
+    if (!ctrl) return false;
+    const r = ctrl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && r.width <= 76 && r.height <= 76) {
+      return true;
+    }
+    if (r.width > 0 && r.height > 0 && r.width <= 120 && r.height <= 120) {
+      const label = `${ctrl.getAttribute('aria-label') || ''} ${ctrl.getAttribute('title') || ''}`;
+      if (MSG_OVERLAY_CTRL_LABEL_RE.test(label)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findClickedMessengerChatImage(event) {
+    if (typeof document.elementsFromPoint === 'function') {
+      const stack = document.elementsFromPoint(event.clientX, event.clientY);
+      for (let i = 0; i < stack.length && i < 16; i += 1) {
+        const el = stack[i];
+        if (el instanceof HTMLImageElement) {
+          return el;
+        }
+        if (isSmallOverlayControl(el)) {
+          return null;
+        }
+      }
+    }
+
+    if (!(event.target instanceof Element)) return null;
+    if (event.target instanceof HTMLImageElement) return event.target;
+    if (isSmallOverlayControl(event.target)) return null;
+
+    let cur = event.target;
+    for (let depth = 0; cur && depth < 4; depth += 1) {
+      const r = cur.getBoundingClientRect();
+      if (r.width > 960 || r.height > 960) break;
+      const imgs = cur.querySelectorAll('img');
+      if (imgs.length === 1) {
+        const candidate = imgs[0];
+        const ir = candidate.getBoundingClientRect();
+        if (
+          event.clientX >= ir.left &&
+          event.clientX <= ir.right &&
+          event.clientY >= ir.top &&
+          event.clientY <= ir.bottom
+        ) {
+          return candidate;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function isCircularAvatarImage(img, rect) {
+    if (Math.abs(rect.width - rect.height) <= 14 && rect.width <= 160) {
+      const cs = window.getComputedStyle(img);
+      const radius = (cs.borderTopLeftRadius || '').trim();
+      if (radius.endsWith('%')) {
+        if (parseFloat(radius) >= 45) return true;
+      } else {
+        const px = parseFloat(radius) || 0;
+        if (px >= Math.min(rect.width, rect.height) * 0.45) return true;
+      }
+    }
+    let cur = img;
+    for (let depth = 0; cur && depth < 3; depth += 1) {
+      const text = `${cur.getAttribute('aria-label') || ''} ${cur.getAttribute('alt') || ''}`;
+      if (/(?:avatar|ảnh\s*đại\s*diện|profile\s*(?:photo|picture))/i.test(text)) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isMessengerTimestampNode(el, stopAt) {
+    let cur = el;
+    while (cur && cur !== stopAt && cur !== document.body) {
+      if (cur.tagName === 'TIME') return true;
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      const meta = `${cur.id || ''} ${cls} ${cur.getAttribute('data-testid') || ''} ${cur.getAttribute('data-id') || ''}`;
+      if (MSG_TIMESTAMP_HINT_RE.test(meta)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function hasVideoThumbnailCues(img, rect) {
+    const ownLabel = `${img.getAttribute('alt') || ''} ${img.getAttribute('aria-label') || ''}`;
+    if (/\b(?:video|reel|clip)\b/i.test(ownLabel)) return true;
+
+    let cur = img.parentElement;
+    for (let depth = 0; cur && depth < 4; depth += 1) {
+      const cr = cur.getBoundingClientRect();
+      if (cr.width > rect.width + 100 || cr.height > rect.height + 100) break;
+      if (cur.querySelector('video')) return true;
+      const labeled = cur.querySelectorAll('[aria-label], [title]');
+      const labeledLimit = Math.min(labeled.length, 24);
+      for (let i = 0; i < labeledLimit; i += 1) {
+        const node = labeled[i];
+        const lbl = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''}`;
+        if (MSG_VIDEO_PLAY_LABEL_RE.test(lbl)) {
+          return true;
+        }
+      }
+      const spans = cur.querySelectorAll('span, div');
+      const limit = Math.min(spans.length, 24);
+      for (let i = 0; i < limit; i += 1) {
+        const el = spans[i];
+        if (el.children.length > 0) continue;
+        const txt = (el.textContent || '').trim();
+        if (!txt || !MSG_DURATION_TEXT_RE.test(txt)) continue;
+        if (isMessengerTimestampNode(el, cur)) continue;
+        const er = el.getBoundingClientRect();
+        if (
+          er.width > 0 &&
+          er.height > 0 &&
+          er.left >= rect.left - 4 &&
+          er.right <= rect.right + 4 &&
+          er.top >= rect.top - 4 &&
+          er.bottom <= rect.bottom + 4
+        ) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isDetachableMessengerChatImage(img, event) {
+    if (!(img instanceof HTMLImageElement)) return false;
+
+    // Gate 7: Never intercept inside native lightbox (user opened it with Option+Click)
+    if (hasMessengerFullscreenOverlay()) return false;
+
+    // Gate 1: Strictly inside main chat message viewport; exclude header, panels, popovers, composer
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    if (!mainEl || !mainEl.contains(img)) return false;
+    if (
+      img.closest(
+        '[role="complementary"], [role="navigation"], [role="dialog"], [role="menu"], [role="listbox"], [role="tooltip"], form, [contenteditable="true"], [role="textbox"]'
+      )
+    ) {
+      return false;
+    }
+    if (event.clientY < 56) return false;
+    const rect = img.getBoundingClientRect();
+    if (rect.top < 56 && rect.height < 110) return false;
+
+    // Reject composer draft attachment thumbnails adjacent to the message input box
+    let composerCheck = img.parentElement;
+    for (let depth = 0; composerCheck && depth < 5 && composerCheck !== mainEl; depth += 1) {
+      const role = composerCheck.getAttribute('role') || '';
+      if (role === 'row' || role === 'grid' || role === 'log') break;
+      if (composerCheck.querySelector('[role="textbox"], [contenteditable="true"]')) {
+        return false;
+      }
+      composerCheck = composerCheck.parentElement;
+    }
+
+    // Gate 2: Minimum display & natural image size
+    if (rect.width < 90 || rect.height < 90) return false;
+    if (img.complete && (img.naturalWidth < 60 || img.naturalHeight < 60)) return false;
+
+    // Gate 3: Exclude avatars
+    if (isCircularAvatarImage(img, rect)) return false;
+
+    // Gate 4: Exclude stickers, emoji, animated GIFs
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (!src || MSG_STICKER_HINT_RE.test(src)) return false;
+    let stickerEl = img;
+    for (let depth = 0; stickerEl && depth < 4 && stickerEl !== mainEl; depth += 1) {
+      const label = `${stickerEl.getAttribute('aria-label') || ''} ${stickerEl.getAttribute('alt') || ''}`;
+      if (MSG_STICKER_LABEL_RE.test(label)) return false;
+      stickerEl = stickerEl.parentElement;
+    }
+
+    // Gate 5: Exclude video thumbnails
+    if (hasVideoThumbnailCues(img, rect)) return false;
+
+    // Gate 6: Link preview card guard — allow Messenger internal media links,
+    // strictly block external domains, l.facebook.com/l.php shims, and non-media FB share cards.
+    const anchor = img.closest('a[href]');
+    if (anchor) {
+      const href = anchor.getAttribute('href') || '';
+      if (href && !href.startsWith('#')) {
+        let parsed;
+        try {
+          parsed = new URL(href, window.location.href);
+        } catch {
+          return false;
+        }
+        if (isRedirectShimHost(parsed.hostname) || !isTrustedMetaHost(parsed.hostname)) {
+          return false;
+        }
+        const isMediaPath =
+          /^\/(?:messenger_media|messages\/media|photo|photos)\b/i.test(parsed.pathname) ||
+          parsed.searchParams.has('attachment_id');
+        if (!isMediaPath) {
+          return false;
+        }
+      }
+    } else {
+      let cardEl = img.parentElement;
+      for (let depth = 0; cardEl && depth < 3 && cardEl !== mainEl; depth += 1) {
+        const cr = cardEl.getBoundingClientRect();
+        if (cr.width > rect.width + 80 || cr.height > rect.height + 140) break;
+        const cardLink = cardEl.querySelector('a[href]');
+        if (cardLink) {
+          try {
+            const parsed = new URL(cardLink.getAttribute('href') || '', window.location.href);
+            if (isRedirectShimHost(parsed.hostname) || !isTrustedMetaHost(parsed.hostname)) {
+              return false;
+            }
+          } catch {}
+        }
+        cardEl = cardEl.parentElement;
+      }
+    }
+
+    return true;
+  }
+
+  function findMessengerLightboxImage() {
+    if (!hasMessengerFullscreenOverlay()) return null;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 360 || vh < 260) return null;
+
+    // Do not show image detach button when the native lightbox is playing a video.
+    const videos = document.querySelectorAll('video');
+    for (let i = 0; i < videos.length; i += 1) {
+      const vr = videos[i].getBoundingClientRect();
+      if (vr.width >= vw * 0.32 && vr.height >= vh * 0.32) {
+        return null;
+      }
+    }
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const sidebarRoot =
+      (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
+      (cachedThreadListRoot && cachedThreadListRoot.isConnected && cachedThreadListRoot) ||
+      document.querySelector('div[role="navigation"]');
+
+    const imgs = document.querySelectorAll('img');
+    let bestImg = null;
+    let bestArea = 0;
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
+      if (sidebarRoot && sidebarRoot.contains(img)) continue;
+      if (mainEl && mainEl.contains(img) && !/\/(?:messages\/media|messenger_media|photo)\b/i.test(window.location.pathname)) {
+        continue;
+      }
+      const r = img.getBoundingClientRect();
+      if (r.width < 140 || r.height < 140) continue;
+      if (r.height <= 96 && r.top >= vh - 140) continue;
+      if (r.right < vw * 0.2 || r.left > vw * 0.8 || r.bottom < vh * 0.15 || r.top > vh * 0.85) {
+        continue;
+      }
+      if (img.complete && img.naturalWidth === 0) continue;
+      const cs = window.getComputedStyle(img);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.1) {
+        continue;
+      }
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        bestImg = img;
+      }
+    }
+    return bestImg;
+  }
+
+  function closeMessengerNativeLightbox() {
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const closeBtns = document.querySelectorAll(
+      '[aria-label*="Đóng" i], [aria-label*="Close" i]'
+    );
+    for (let i = 0; i < closeBtns.length; i += 1) {
+      const b = closeBtns[i];
+      if (b.id === MSG_DETACH_BTN_ID || b.id === 'chathub-close-info-btn') continue;
+      if (b.closest('[role="complementary"]')) continue;
+      if (mainEl && mainEl.contains(b) && !/\/(?:messages\/media|messenger_media|photo)\b/i.test(window.location.pathname)) {
+        continue;
+      }
+      const br = b.getBoundingClientRect();
+      if (br.width >= 18 && br.width <= 72 && br.height >= 18 && br.height <= 72 && br.top <= 96) {
+        try {
+          b.click();
+          return;
+        } catch {}
+      }
+    }
+    try {
+      const esc = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.dispatchEvent(esc);
+      window.dispatchEvent(esc);
+    } catch {}
+  }
+
+  function removeMessengerLightboxDetachBtn() {
+    const existing = document.getElementById(MSG_DETACH_BTN_ID);
+    if (existing) {
+      existing.remove();
+    }
+  }
+
+  function detachMessengerLightboxImage() {
+    const lbImg = findMessengerLightboxImage();
+    if (!lbImg) return false;
+    if (!dispatchMessengerImagePreview(lbImg)) return false;
+    removeMessengerLightboxDetachBtn();
+    closeMessengerNativeLightbox();
+    if (unifiedModeActive) {
+      scheduleOverlayYieldCheck([80, 240, 500]);
+    }
+    scheduleMessengerLightboxDetachSync([100, 320]);
+    return true;
+  }
+
+  function syncMessengerLightboxDetachBtn() {
+    const lbImg = findMessengerLightboxImage();
+    const existing = document.getElementById(MSG_DETACH_BTN_ID);
+    if (!lbImg) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+
+    const btn = document.createElement('button');
+    btn.id = MSG_DETACH_BTN_ID;
+    btn.type = 'button';
+    btn.textContent = '↗ Tách cửa sổ';
+    btn.title = 'Tách ảnh ra cửa sổ nổi độc lập (O)';
+    btn.style.cssText = [
+      'position:fixed',
+      'top:14px',
+      'left:50%',
+      'transform:translateX(-50%)',
+      'z-index:2147483646',
+      'display:inline-flex',
+      'align-items:center',
+      'gap:6px',
+      'height:32px',
+      'padding:0 14px',
+      'border-radius:999px',
+      'border:1px solid rgba(255,255,255,0.2)',
+      'background:rgba(24,26,30,0.86)',
+      'color:#f9fafb',
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif',
+      'font-size:12.5px',
+      'font-weight:600',
+      'line-height:1',
+      'cursor:pointer',
+      'backdrop-filter:blur(14px)',
+      '-webkit-backdrop-filter:blur(14px)',
+      'box-shadow:0 4px 18px rgba(0,0,0,0.38)',
+      'user-select:none',
+      '-webkit-user-select:none',
+    ].join(';');
+    btn.addEventListener(
+      'click',
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        detachMessengerLightboxImage();
+      },
+      true
+    );
+    (document.body || document.documentElement).appendChild(btn);
+  }
+
+  let messengerLightboxDetachTimers = [];
+
+  function clearMessengerLightboxDetachTimers() {
+    for (let i = 0; i < messengerLightboxDetachTimers.length; i += 1) {
+      clearTimeout(messengerLightboxDetachTimers[i]);
+    }
+    messengerLightboxDetachTimers = [];
+  }
+
+  function scheduleMessengerLightboxDetachSync(delays) {
+    clearMessengerLightboxDetachTimers();
+    const list = Array.isArray(delays) ? delays : [delays];
+    for (let i = 0; i < list.length; i += 1) {
+      messengerLightboxDetachTimers.push(
+        setTimeout(() => {
+          syncMessengerLightboxDetachBtn();
+        }, list[i])
+      );
+    }
+  }
+
+  // Capture-phase click guard for chat photo detach (PA 3+), non-chat Facebook links,
+  // explicit external links, and lightweight header-button clicks (Messenger's native `(i)` toggle).
   document.addEventListener(
     'click',
     (event) => {
+      if (event.target instanceof Element && event.target.closest(`#${MSG_DETACH_BTN_ID}`)) {
+        return;
+      }
+
+      if (
+        event.button === 0 &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.shiftKey &&
+        isChatPath(window.location.pathname)
+      ) {
+        const chatImg = findClickedMessengerChatImage(event);
+        if (chatImg && isDetachableMessengerChatImage(chatImg, event)) {
+          if (dispatchMessengerImagePreview(chatImg)) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            return;
+          }
+        }
+      }
+
       if (event.target instanceof Element) {
         const clickedBtn = event.target.closest('[role="button"], button');
         if (clickedBtn && clickedBtn.id !== 'chathub-close-info-btn' && event.clientY <= 96) {
@@ -3702,6 +4273,7 @@
         threadListUnreadDirty = true;
       }
       if (unifiedModeActive) scheduleOverlayYieldCheck([25, 110, 260, 550]);
+      scheduleMessengerLightboxDetachSync([80, 260, 560]);
     },
     { capture: true, passive: true }
   );
@@ -3725,6 +4297,33 @@
       scheduleOverlayYieldCheck([30, 140]);
     },
     { capture: true, passive: true }
+  );
+  window.addEventListener(
+    'keydown',
+    (event) => {
+      if (
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.isComposing &&
+        event.key &&
+        event.key.toLowerCase() === 'o' &&
+        !isEditableTarget(event.target) &&
+        !isEditableTarget(document.activeElement)
+      ) {
+        if (document.getElementById(MSG_DETACH_BTN_ID) || findMessengerLightboxImage()) {
+          if (detachMessengerLightboxImage()) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+        }
+      }
+      if (event.key === 'Escape' || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        scheduleMessengerLightboxDetachSync([80, 260]);
+      }
+    },
+    true
   );
   window.addEventListener(
     'keydown',

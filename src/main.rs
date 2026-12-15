@@ -1,4 +1,5 @@
 mod dock;
+mod image_viewer;
 mod menu;
 mod notify;
 mod service;
@@ -9,15 +10,15 @@ mod window_state;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder, WindowId};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
@@ -31,22 +32,34 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExt
 #[cfg(target_os = "macos")]
 use wry::WebViewBuilderExtDarwin;
 
+use image_viewer::{
+    allocate_preview_temp_path, build_protocol_response, clamp_position_to_monitor,
+    cleanup_preview_cache_dir, compute_initial_or_cascade_position, compute_viewer_window_size,
+    compute_viewer_window_size_for_bounds, copy_image_file_to_pasteboard, decode_base64,
+    detect_image_format, is_viewer_ipc_origin_allowed, monitor_rect_from_handle,
+    open_preview_image_in_mac_preview, save_preview_image_to_downloads, strip_data_url_base64,
+    validate_and_finalize_downloaded_preview, write_preview_image_bytes, MonitorRect, PreviewEntry,
+    PreviewProtocolRegistry, ValidatedPreviewImage, MAX_VIEWER_WINDOWS, PREVIEW_PROTOCOL_SCHEME,
+    PREVIEW_VIEWER_URL, VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH,
+};
 use menu::{build_menus, MenuAction};
 use service::ServiceId;
 use unified::{
     RawThreadItem, ServiceFeedStatus, UnifiedAggregator, UnifiedSnapshotPayload, ViewTab,
 };
 use url_guard::{
-    is_allowed_download_url, is_allowed_in_app_url, is_allowed_in_app_url_for,
-    is_allowed_zalo_in_app_url, is_blocked_facebook_nav_url, is_call_popup_url, is_chat_page_url,
-    is_facebook_home_redirect, is_meta_download_url, is_meta_infra_url, is_service_download_url,
-    is_service_trusted_origin, is_trusted_page_url, is_zalo_call_popup_url, is_zalo_download_url,
-    safe_external_url, safe_external_url_for, sanitize_download_path, MESSENGER_URL,
+    is_allowed_download_url, is_allowed_image_preview_url, is_allowed_in_app_url,
+    is_allowed_in_app_url_for, is_allowed_zalo_in_app_url, is_blocked_facebook_nav_url,
+    is_call_popup_url, is_chat_page_url, is_facebook_home_redirect, is_meta_download_url,
+    is_meta_infra_url, is_service_download_url, is_service_trusted_origin, is_trusted_page_url,
+    is_zalo_call_popup_url, is_zalo_download_url, safe_external_url, safe_external_url_for,
+    sanitize_download_path, MESSENGER_URL,
 };
 use webview_mac::{
     clear_service_data_and_then, configure_unified_titlebar, install_mac_delegates,
     install_wake_observer, is_nsapp_hidden, prevent_app_nap, release_download_destination,
-    reserve_download_destination, start_download_url, unhide_nsapp, ServiceWebViewHandles,
+    reserve_download_destination, start_download_url, start_preview_download_url, unhide_nsapp,
+    PreviewDownloadResult, ServiceWebViewHandles,
 };
 use window_state::{
     capture_normal_bounds, load_window_state, save_window_state, WindowBounds, MIN_HEIGHT,
@@ -64,6 +77,8 @@ const WAKE_REFRESH_DELAY: Duration = Duration::from_millis(2200);
 const MAX_TRACKED_DOWNLOAD_ENTRIES: usize = 128;
 const MAX_CRASH_RELOADS_PER_WINDOW: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(30);
+const MAX_IPC_BODY_BYTES: usize = 29 * 1024 * 1024;
+const MAX_VIEWER_IPC_BODY_BYTES: usize = 8 * 1024;
 
 const SAFARI_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
@@ -72,7 +87,14 @@ const ZALO_INJECT_TEMPLATE: &str = include_str!("inject_zalo.js");
 const TOPBAR_HTML_TEMPLATE: &str = include_str!("topbar.html");
 const UNIFIED_HTML_TEMPLATE: &str = include_str!("unified.html");
 const OFFLINE_HTML_TEMPLATE: &str = include_str!("offline.html");
+const IMAGE_VIEWER_HTML_TEMPLATE: &str = include_str!("image_viewer.html");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/trayTemplate@2x.png");
+
+#[derive(Debug, Clone)]
+enum ImagePreviewSource {
+    RemoteUrl(String),
+    Base64(String),
+}
 
 #[derive(Debug, Clone)]
 enum UserEvent {
@@ -130,6 +152,19 @@ enum UserEvent {
     RetryLoad(ServiceId),
     IncomingNotification(notify::IncomingNotification),
     NotificationClicked(notify::NotificationClickTarget),
+    OpenImagePreview {
+        service: ServiceId,
+        source: ImagePreviewSource,
+        title_hint: Option<String>,
+    },
+    PreviewDownloadCompleted(PreviewDownloadResult),
+    ImageViewerReady(WindowId),
+    ImageViewerTogglePin(WindowId),
+    ImageViewerCopy(WindowId),
+    ImageViewerSave(WindowId),
+    ImageViewerOpenPreviewApp(WindowId),
+    ImageViewerClose(WindowId),
+    ImageViewerDimensions(WindowId, u32, u32),
     MenuAction(MenuAction),
     TrayToggle,
     SystemWake,
@@ -143,6 +178,7 @@ struct IpcMessage {
     service: Option<String>,
     tab: Option<String>,
     url: Option<String>,
+    data_base64: Option<String>,
     count: Option<u32>,
     width: Option<u32>,
     collapsed: Option<bool>,
@@ -158,6 +194,44 @@ struct IpcMessage {
     active_thread_id: Option<String>,
     active_thread_title: Option<String>,
     query: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ViewerIpcMessage {
+    token: String,
+    action: String,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageViewerPayload {
+    image_url: String,
+    service_label: String,
+    title: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    pinned: bool,
+}
+
+struct ImageViewerRuntime {
+    window: Window,
+    webview: WebView,
+    image_id: String,
+    file_path: PathBuf,
+    title: String,
+    service: ServiceId,
+    pinned: bool,
+    user_moved: bool,
+    was_cascaded: bool,
+    last_programmatic_pos: Option<LogicalPosition<f64>>,
+    suppress_moved_until: Option<Instant>,
+    handed_to_preview: bool,
+    ready: bool,
+    needs_dimension_fit: bool,
+    pending_payload: Option<ImageViewerPayload>,
+    open_seq: u64,
 }
 
 struct ServiceRuntime {
@@ -261,10 +335,12 @@ fn generate_ipc_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let pid = std::process::id();
+    let pid = std::process::id() as u64;
     let stack_var = 0u8;
-    let addr = (&stack_var as *const u8) as usize;
-    format!("{nanos:x}-{pid:x}-{addr:x}")
+    let addr = (&stack_var as *const u8) as u64;
+    let hi = (nanos >> 64) as u64 ^ (pid << 32) ^ addr;
+    let lo = (nanos as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ addr.rotate_left(17);
+    format!("{hi:016x}{lo:016x}")
 }
 
 fn render_offline_html(service: ServiceId, ipc_token: &str) -> String {
@@ -370,7 +446,8 @@ fn is_ipc_origin_allowed(service: ServiceId, action: &str, uri: &str) -> bool {
         | "connection_state"
         | "threads_snapshot"
         | "overlay_yield"
-        | "notify" => is_service_trusted_origin(service, uri),
+        | "notify"
+        | "open_image_preview" => is_service_trusted_origin(service, uri),
         "sidebar_width" => {
             service == ServiceId::Messenger && is_service_trusted_origin(service, uri)
         }
@@ -549,6 +626,9 @@ fn build_service_runtime(
             }
         })
         .with_ipc_handler(move |req| {
+            if req.body().len() > MAX_IPC_BODY_BYTES {
+                return;
+            }
             let origin_uri = req.uri().to_string();
             if let Ok(msg) = serde_json::from_str::<IpcMessage>(req.body()) {
                 if msg.token != expected_token {
@@ -639,6 +719,36 @@ fn build_service_runtime(
                             },
                         ));
                     }
+                    "open_image_preview" => {
+                        let title_hint = msg.title.and_then(|t| {
+                            let clean: String = t
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(96)
+                                .collect();
+                            let trimmed = clean.trim().to_string();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed)
+                            }
+                        });
+                        if let Some(data_b64) = msg.data_base64.filter(|s| !s.trim().is_empty()) {
+                            let _ = ipc_proxy.send_event(UserEvent::OpenImagePreview {
+                                service,
+                                source: ImagePreviewSource::Base64(data_b64),
+                                title_hint,
+                            });
+                        } else if let Some(url) = msg.url {
+                            if is_allowed_image_preview_url(service, &url) {
+                                let _ = ipc_proxy.send_event(UserEvent::OpenImagePreview {
+                                    service,
+                                    source: ImagePreviewSource::RemoteUrl(url),
+                                    title_hint,
+                                });
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -659,6 +769,7 @@ fn build_service_runtime(
 
     let fail_proxy = proxy.clone();
     let mac_dl_proxy = proxy.clone();
+    let mac_preview_proxy = proxy.clone();
     let mac_handles = install_mac_delegates(
         &webview,
         service,
@@ -674,6 +785,9 @@ fn build_service_runtime(
                 filename,
                 success,
             });
+        }),
+        Box::new(move |result| {
+            let _ = mac_preview_proxy.send_event(UserEvent::PreviewDownloadCompleted(result));
         }),
     );
 
@@ -957,6 +1071,444 @@ fn sync_tray_toggle_label(window: &Window, tray_toggle_item: &tray_icon::menu::M
     }
 }
 
+fn build_viewer_window_title(service: ServiceId, title_hint: Option<&str>) -> String {
+    if let Some(hint) = title_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{hint} — {} · ChatHub", service.display_name())
+    } else {
+        format!("Ảnh {} — ChatHub", service.display_name())
+    }
+}
+
+fn build_viewer_save_name(service: ServiceId, window_title: &str) -> String {
+    let default_title = format!("Ảnh {} — ChatHub", service.display_name());
+    if window_title != default_title {
+        let suffix = format!(" — {} · ChatHub", service.display_name());
+        if let Some(stem) = window_title.strip_suffix(&suffix) {
+            let trimmed = stem.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    format!("chathub-{}", service.as_str())
+}
+
+fn remove_viewer_cache_entry(
+    registry: &PreviewProtocolRegistry,
+    image_id: &str,
+    file_path: &Path,
+    handed_to_preview: bool,
+) {
+    if let Ok(mut map) = registry.lock() {
+        map.remove(image_id);
+    }
+    if !handed_to_preview {
+        let _ = std::fs::remove_file(file_path);
+    }
+}
+
+fn eval_viewer_load_image(webview: &WebView, payload: &ImageViewerPayload) {
+    if let Ok(json) = serde_json::to_string(payload) {
+        let script =
+            format!("window.__chathubLoadImage && window.__chathubLoadImage({json});");
+        let _ = webview.evaluate_script(&script);
+    }
+}
+
+fn eval_viewer_toast(webview: &WebView, message: &str, is_error: bool) {
+    if let Ok(msg_json) = serde_json::to_string(message) {
+        let script = format!(
+            "window.__chathubShowToast && window.__chathubShowToast({msg_json}, {is_error});"
+        );
+        let _ = webview.evaluate_script(&script);
+    }
+}
+
+fn main_window_monitor_and_bounds(window: &Window) -> (Option<MonitorRect>, Option<MonitorRect>) {
+    let monitor = window.current_monitor().map(|m| monitor_rect_from_handle(&m));
+    let scale = window.scale_factor();
+    let size: LogicalSize<f64> = window.inner_size().to_logical(scale);
+    let bounds = window.outer_position().ok().map(|p| {
+        let lp: LogicalPosition<f64> = p.to_logical(scale);
+        MonitorRect {
+            x: lp.x,
+            y: lp.y,
+            width: size.width,
+            height: size.height,
+        }
+    });
+    (monitor, bounds)
+}
+
+const VIEWER_PROGRAMMATIC_MOVE_GRACE: Duration = Duration::from_millis(120);
+
+fn resize_and_position_existing_viewer(
+    rt: &mut ImageViewerRuntime,
+    new_size: LogicalSize<f64>,
+    main_window: &Window,
+    keep_cascade_pos: bool,
+) {
+    let monitor_rect = rt
+        .window
+        .current_monitor()
+        .or_else(|| main_window.current_monitor())
+        .map(|m| monitor_rect_from_handle(&m));
+    let (_, main_bounds) = main_window_monitor_and_bounds(main_window);
+    let cur_pos = rt.window.outer_position().ok().map(|phys| {
+        let scale = rt.window.scale_factor();
+        phys.to_logical::<f64>(scale)
+    });
+
+    let should_keep_pos = rt.user_moved || (keep_cascade_pos && rt.was_cascaded);
+    let target_pos = if should_keep_pos {
+        cur_pos.map(|p| clamp_position_to_monitor(p, new_size, monitor_rect))
+    } else {
+        if !keep_cascade_pos {
+            rt.was_cascaded = false;
+        }
+        Some(compute_initial_or_cascade_position(
+            new_size,
+            main_bounds,
+            None,
+            monitor_rect,
+        ))
+    };
+
+    // Record programmatic intent BEFORE `set_inner_size` so any Cocoa `windowDidMove:`
+    // emitted during resize/reposition never falsely marks `user_moved = true`.
+    rt.suppress_moved_until = Some(Instant::now() + VIEWER_PROGRAMMATIC_MOVE_GRACE);
+    if let Some(pos) = target_pos {
+        rt.last_programmatic_pos = Some(pos);
+    }
+
+    rt.window.set_inner_size(new_size);
+
+    if let Some(pos) = target_pos {
+        let needs_move = !should_keep_pos
+            || cur_pos.is_none_or(|c| (pos.x - c.x).abs() > 1.0 || (pos.y - c.y).abs() > 1.0);
+        if needs_move {
+            rt.window.set_outer_position(pos);
+        }
+    }
+
+    if let Ok(phys) = rt.window.outer_position() {
+        let scale = rt.window.scale_factor();
+        rt.last_programmatic_pos = Some(phys.to_logical::<f64>(scale));
+    }
+}
+
+struct ImageViewerStore {
+    viewers: HashMap<WindowId, ImageViewerRuntime>,
+    registry: PreviewProtocolRegistry,
+    viewer_html: String,
+    ipc_token: String,
+    next_open_seq: u64,
+}
+
+impl ImageViewerStore {
+    fn new(viewer_html: String, ipc_token: String) -> Self {
+        Self {
+            viewers: HashMap::new(),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            viewer_html,
+            ipc_token,
+            next_open_seq: 0,
+        }
+    }
+
+    fn close_viewer(&mut self, window_id: WindowId, main_window: &Window) {
+        if let Some(rt) = self.viewers.remove(&window_id) {
+            remove_viewer_cache_entry(
+                &self.registry,
+                &rt.image_id,
+                &rt.file_path,
+                rt.handed_to_preview,
+            );
+            drop(rt);
+            if is_app_window_visible(main_window) {
+                main_window.set_focus();
+            }
+        }
+    }
+
+    fn shutdown_all(&mut self, clean_cache_dir: bool) {
+        for (_, rt) in self.viewers.drain() {
+            remove_viewer_cache_entry(&self.registry, &rt.image_id, &rt.file_path, false);
+        }
+        if let Ok(mut map) = self.registry.lock() {
+            map.clear();
+        }
+        if clean_cache_dir {
+            cleanup_preview_cache_dir();
+        }
+    }
+
+    fn open_validated(
+        &mut self,
+        validated: ValidatedPreviewImage,
+        service: ServiceId,
+        title_hint: Option<String>,
+        event_loop_target: &EventLoopWindowTarget<UserEvent>,
+        main_window: &Window,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        if let Ok(mut map) = self.registry.lock() {
+            map.insert(
+                validated.image_id.clone(),
+                PreviewEntry {
+                    path: validated.file_path.clone(),
+                    mime: validated.format.mime_type(),
+                },
+            );
+        } else {
+            let _ = std::fs::remove_file(&validated.file_path);
+            return;
+        }
+
+        let title = build_viewer_window_title(service, title_hint.as_deref());
+        let image_url = format!("{PREVIEW_PROTOCOL_SCHEME}://localhost/image/{}", validated.image_id);
+        let needs_dimension_fit = validated.width.is_none() || validated.height.is_none();
+
+        // Reuse an unpinned viewer if one exists; otherwise if MAX_VIEWER_WINDOWS is reached,
+        // recycle the oldest viewer so we never silently fail or leak windows.
+        let reuse_id = self
+            .viewers
+            .iter()
+            .filter(|(_, rt)| !rt.pinned)
+            .max_by_key(|(_, rt)| rt.open_seq)
+            .map(|(&id, _)| id)
+            .or_else(|| {
+                if self.viewers.len() >= MAX_VIEWER_WINDOWS {
+                    self.viewers
+                        .iter()
+                        .min_by_key(|(_, rt)| rt.open_seq)
+                        .map(|(&id, _)| id)
+                } else {
+                    None
+                }
+            });
+
+        self.next_open_seq = self.next_open_seq.wrapping_add(1);
+        let open_seq = self.next_open_seq;
+
+        if let Some(target_id) = reuse_id {
+            if let Some(rt) = self.viewers.get_mut(&target_id) {
+                remove_viewer_cache_entry(
+                    &self.registry,
+                    &rt.image_id,
+                    &rt.file_path,
+                    rt.handed_to_preview,
+                );
+                rt.image_id = validated.image_id;
+                rt.file_path = validated.file_path;
+                rt.title = title.clone();
+                rt.service = service;
+                rt.handed_to_preview = false;
+                rt.needs_dimension_fit = needs_dimension_fit;
+                rt.open_seq = open_seq;
+
+                let monitor_handle = rt
+                    .window
+                    .current_monitor()
+                    .or_else(|| main_window.current_monitor());
+                let new_size = compute_viewer_window_size(
+                    validated.width,
+                    validated.height,
+                    monitor_handle.as_ref(),
+                );
+                resize_and_position_existing_viewer(rt, new_size, main_window, false);
+                rt.window.set_title(&title);
+
+                let payload = ImageViewerPayload {
+                    image_url,
+                    service_label: service.display_name().to_string(),
+                    title,
+                    width: validated.width,
+                    height: validated.height,
+                    pinned: rt.pinned,
+                };
+                if rt.ready {
+                    eval_viewer_load_image(&rt.webview, &payload);
+                } else {
+                    rt.pending_payload = Some(payload);
+                }
+
+                if rt.window.is_minimized() {
+                    rt.window.set_minimized(false);
+                }
+                rt.window.set_visible(true);
+                rt.window.set_focus();
+                let _ = rt.webview.focus();
+                return;
+            }
+        }
+
+        let last_viewer_pos = self
+            .viewers
+            .values()
+            .max_by_key(|rt| rt.open_seq)
+            .and_then(|rt| {
+                let scale = rt.window.scale_factor();
+                rt.window
+                    .outer_position()
+                    .ok()
+                    .map(|p| p.to_logical::<f64>(scale))
+            });
+        let was_cascaded = last_viewer_pos.is_some();
+        let (mon_rect, main_bounds) = main_window_monitor_and_bounds(main_window);
+        let win_size =
+            compute_viewer_window_size_for_bounds(validated.width, validated.height, mon_rect);
+        let win_pos =
+            compute_initial_or_cascade_position(win_size, main_bounds, last_viewer_pos, mon_rect);
+
+        let viewer_window = match WindowBuilder::new()
+            .with_title(&title)
+            .with_inner_size(win_size)
+            .with_min_inner_size(LogicalSize::new(VIEWER_MIN_WIDTH, VIEWER_MIN_HEIGHT))
+            .with_position(win_pos)
+            .with_visible(true)
+            .build(event_loop_target)
+        {
+            Ok(w) => w,
+            Err(_) => {
+                remove_viewer_cache_entry(
+                    &self.registry,
+                    &validated.image_id,
+                    &validated.file_path,
+                    false,
+                );
+                return;
+            }
+        };
+
+        let viewer_win_id = viewer_window.id();
+        let proto_html = self.viewer_html.clone();
+        let proto_registry = self.registry.clone();
+        let ipc_proxy = proxy.clone();
+        let expected_token = self.ipc_token.clone();
+
+        let viewer_webview = match WebViewBuilder::new()
+            .with_incognito(true)
+            .with_accept_first_mouse(true)
+            .with_custom_protocol(
+                PREVIEW_PROTOCOL_SCHEME.to_string(),
+                move |_webview_id, request| {
+                    if request.uri().host() != Some("localhost") {
+                        return wry::http::Response::builder()
+                            .status(wry::http::StatusCode::FORBIDDEN)
+                            .header(wry::http::header::CACHE_CONTROL, "no-store")
+                            .body(std::borrow::Cow::Borrowed(&b"forbidden"[..]))
+                            .unwrap_or_else(|_| {
+                                wry::http::Response::new(std::borrow::Cow::Borrowed(
+                                    &b"forbidden"[..],
+                                ))
+                            });
+                    }
+                    build_protocol_response(request.uri().path(), &proto_html, &proto_registry)
+                },
+            )
+            .with_url(PREVIEW_VIEWER_URL)
+            .with_navigation_handler(|url| is_viewer_ipc_origin_allowed(&url))
+            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+            .with_ipc_handler(move |req| {
+                if req.body().len() > MAX_VIEWER_IPC_BODY_BYTES {
+                    return;
+                }
+                if !is_viewer_ipc_origin_allowed(&req.uri().to_string()) {
+                    return;
+                }
+                let Ok(msg) = serde_json::from_str::<ViewerIpcMessage>(req.body()) else {
+                    return;
+                };
+                if msg.token != expected_token {
+                    return;
+                }
+                match msg.action.as_str() {
+                    "ready" => {
+                        let _ = ipc_proxy.send_event(UserEvent::ImageViewerReady(viewer_win_id));
+                    }
+                    "toggle_pin" => {
+                        let _ =
+                            ipc_proxy.send_event(UserEvent::ImageViewerTogglePin(viewer_win_id));
+                    }
+                    "copy" => {
+                        let _ = ipc_proxy.send_event(UserEvent::ImageViewerCopy(viewer_win_id));
+                    }
+                    "save" => {
+                        let _ = ipc_proxy.send_event(UserEvent::ImageViewerSave(viewer_win_id));
+                    }
+                    "open_preview" => {
+                        let _ = ipc_proxy
+                            .send_event(UserEvent::ImageViewerOpenPreviewApp(viewer_win_id));
+                    }
+                    "close" => {
+                        let _ = ipc_proxy.send_event(UserEvent::ImageViewerClose(viewer_win_id));
+                    }
+                    "dimensions" => {
+                        if let (Some(w), Some(h)) = (msg.width, msg.height) {
+                            if w > 0 && h > 0 {
+                                let _ = ipc_proxy.send_event(UserEvent::ImageViewerDimensions(
+                                    viewer_win_id,
+                                    w,
+                                    h,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            })
+            .build(&viewer_window)
+        {
+            Ok(wv) => wv,
+            Err(_) => {
+                remove_viewer_cache_entry(
+                    &self.registry,
+                    &validated.image_id,
+                    &validated.file_path,
+                    false,
+                );
+                drop(viewer_window);
+                return;
+            }
+        };
+
+        let payload = ImageViewerPayload {
+            image_url,
+            service_label: service.display_name().to_string(),
+            title: title.clone(),
+            width: validated.width,
+            height: validated.height,
+            pinned: false,
+        };
+
+        viewer_window.set_focus();
+        let _ = viewer_webview.focus();
+
+        self.viewers.insert(
+            viewer_win_id,
+            ImageViewerRuntime {
+                window: viewer_window,
+                webview: viewer_webview,
+                image_id: validated.image_id,
+                file_path: validated.file_path,
+                title,
+                service,
+                pinned: false,
+                user_moved: false,
+                was_cascaded,
+                last_programmatic_pos: Some(win_pos),
+                suppress_moved_until: Some(Instant::now() + VIEWER_PROGRAMMATIC_MOVE_GRACE),
+                handed_to_preview: false,
+                ready: false,
+                needs_dimension_fit,
+                pending_payload: Some(payload),
+                open_seq,
+            },
+        );
+    }
+}
+
 fn run_smoke_test_guards() -> bool {
     let allowed = [
         "https://www.facebook.com/messages/",
@@ -1004,6 +1556,19 @@ fn run_smoke_test_guards() -> bool {
         notify::NotificationDecision::Emit(_)
     );
 
+    let empty_preview_registry: PreviewProtocolRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let viewer_protocol_ok = build_protocol_response("/viewer.html", "ok", &empty_preview_registry)
+        .status()
+        == wry::http::StatusCode::OK
+        && build_protocol_response("/image/../../etc/passwd", "ok", &empty_preview_registry)
+            .status()
+            == wry::http::StatusCode::BAD_REQUEST;
+    let png_magic_ok =
+        detect_image_format(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").is_some()
+            && detect_image_format(b"<html><body>bad</body></html>").is_none();
+    let base64_ok =
+        decode_base64("SGVsbG8=").as_deref() == Ok(&b"Hello"[..]) && decode_base64("bad*").is_err();
+
     allowed.iter().all(|u| is_allowed_in_app_url(u))
         && is_chat_page_url("https://www.facebook.com/messages/")
         && !is_chat_page_url("https://www.facebook.com/login/")
@@ -1012,6 +1577,18 @@ fn run_smoke_test_guards() -> bool {
         && is_meta_download_url("https://lookaside.fbsbx.com/file/123")
         && is_allowed_zalo_in_app_url("https://chat.zalo.me/")
         && is_zalo_download_url("https://f-dl.zdn.vn/file/report.pdf")
+        && is_allowed_image_preview_url(
+            ServiceId::Messenger,
+            "https://scontent.fsgn5-2.fna.fbcdn.net/v/photo.jpg",
+        )
+        && is_allowed_image_preview_url(ServiceId::Zalo, "https://f48-zpg-r.zdn.vn/123/photo.jpg")
+        && !is_allowed_image_preview_url(ServiceId::Messenger, "https://evil.example.com/a.jpg")
+        && !is_allowed_image_preview_url(ServiceId::Zalo, "http://f48-zpg-r.zdn.vn/123/photo.jpg")
+        && base64_ok
+        && png_magic_ok
+        && viewer_protocol_ok
+        && is_viewer_ipc_origin_allowed(PREVIEW_VIEWER_URL)
+        && !is_viewer_ipc_origin_allowed("about:blank")
         && safe_external_url("https://www.fbsbx.com/test").is_none()
         && safe_external_url_for(ServiceId::Zalo, "https://example.com").is_some()
         && is_ipc_origin_allowed(
@@ -1021,6 +1598,21 @@ fn run_smoke_test_guards() -> bool {
         )
         && is_ipc_origin_allowed(ServiceId::Zalo, "notify", "https://chat.zalo.me/")
         && !is_ipc_origin_allowed(ServiceId::Zalo, "notify", "about:blank")
+        && is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "open_image_preview",
+            "https://www.facebook.com/messages/t/123",
+        )
+        && is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "open_image_preview",
+            "https://chat.zalo.me/",
+        )
+        && !is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "open_image_preview",
+            "https://evil.example.com/",
+        )
         && unbundled_notify_safe
         && notify_emits
         && blocked
@@ -1037,9 +1629,16 @@ fn run_smoke_test_guards() -> bool {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
+    if !is_smoke_test {
+        cleanup_preview_cache_dir();
+    }
     let ipc_token = generate_ipc_token();
+    let viewer_ipc_token = generate_ipc_token();
     let topbar_html = TOPBAR_HTML_TEMPLATE.replace("__IPC_TOKEN__", &ipc_token);
     let unified_html = UNIFIED_HTML_TEMPLATE.replace("__IPC_TOKEN__", &ipc_token);
+    let image_viewer_html =
+        IMAGE_VIEWER_HTML_TEMPLATE.replace("__VIEWER_IPC_TOKEN__", &viewer_ipc_token);
+    let mut viewer_store = ImageViewerStore::new(image_viewer_html, viewer_ipc_token);
 
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -1347,7 +1946,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_notifications_item = menus.app_notifications_item;
     let tray_notifications_item = menus.tray_notifications_item;
 
-    event_loop.run(move |event, _, control_flow| {
+    let main_window_id = window.id();
+    let mut next_preview_request_id: u64 = 0;
+
+    event_loop.run(move |event, event_loop_target, control_flow| {
         let _keep_app_nap_guard = &_app_nap_guard;
         let _keep_wake_observer_guard = &_wake_observer_guard;
         let _keep_native_notifier = &native_notifier;
@@ -1355,161 +1957,230 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match event {
             Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
+                window_id,
+                event: win_event,
                 ..
             } => {
-                save_deadline = None;
-                if !is_smoke_test {
-                    save_window_state(
-                        &window,
-                        &mut normal_bounds,
-                        active_service,
-                        active_tab == ViewTab::Unified,
-                        notifications_enabled,
-                    );
-                }
-                if cfg!(target_os = "macos") && !is_quitting {
-                    window.set_visible(false);
-                    tray_toggle_item.set_text("Hiện ChatHub");
-                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
-                    sync_unified_service_scrapers(&mut unified, &messenger, &zalo, false, false);
-                } else {
-                    should_exit = true;
-                }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Resized(_),
-                ..
-            } => {
-                let (new_topbar_rect, new_content_rect) = compute_layout_rects(&window);
-                let _ = topbar_webview.set_bounds(new_topbar_rect);
-                match active_service {
-                    ServiceId::Messenger => {
-                        let _ = messenger.webview.set_bounds(new_content_rect);
-                        messenger.needs_bounds_sync = false;
-                        zalo.needs_bounds_sync = true;
-                    }
-                    ServiceId::Zalo => {
-                        let _ = zalo.webview.set_bounds(new_content_rect);
-                        zalo.needs_bounds_sync = false;
-                        messenger.needs_bounds_sync = true;
-                    }
-                }
-                let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
-                sync_unified_overlay(
-                    &window,
-                    &mut unified,
-                    active_tab,
-                    is_active_service_overlay_blocked(active_service, &messenger, &zalo),
-                    sidebar_w,
-                );
-                let scrapers_on = should_enable_unified_scrapers(
-                    &window,
-                    active_tab,
-                    sidebar_w,
-                    is_active_service_collapsed(active_service, &messenger, &zalo),
-                );
-                sync_unified_service_scrapers(&mut unified, &messenger, &zalo, scrapers_on, false);
-                if !is_smoke_test {
-                    capture_normal_bounds(&window, &mut normal_bounds);
-                    save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                }
-            }
-            Event::WindowEvent {
-                event:
-                    WindowEvent::ScaleFactorChanged {
-                        scale_factor,
-                        new_inner_size,
-                    },
-                ..
-            } => {
-                let logical_size: LogicalSize<f64> = new_inner_size.to_logical(scale_factor);
-                let (new_topbar_rect, new_content_rect) =
-                    compute_layout_rects_for_size(logical_size);
-                let _ = topbar_webview.set_bounds(new_topbar_rect);
-                match active_service {
-                    ServiceId::Messenger => {
-                        let _ = messenger.webview.set_bounds(new_content_rect);
-                        messenger.needs_bounds_sync = false;
-                        zalo.needs_bounds_sync = true;
-                    }
-                    ServiceId::Zalo => {
-                        let _ = zalo.webview.set_bounds(new_content_rect);
-                        zalo.needs_bounds_sync = false;
-                        messenger.needs_bounds_sync = true;
-                    }
-                }
-                let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
-                let (overlay_rect, can_show) =
-                    compute_unified_sidebar_rect_for_size(logical_size, sidebar_w);
-                sync_unified_overlay_for_rect(
-                    &mut unified,
-                    overlay_rect,
-                    can_show,
-                    active_tab,
-                    is_active_service_overlay_blocked(active_service, &messenger, &zalo),
-                );
-                let scrapers_on = should_enable_unified_scrapers_for_size(
-                    &window,
-                    logical_size,
-                    active_tab,
-                    sidebar_w,
-                    is_active_service_collapsed(active_service, &messenger, &zalo),
-                );
-                sync_unified_service_scrapers(&mut unified, &messenger, &zalo, scrapers_on, false);
-                if !is_smoke_test {
-                    capture_normal_bounds(&window, &mut normal_bounds);
-                    save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Moved(_),
-                ..
-            } => {
-                if !is_smoke_test {
-                    capture_normal_bounds(&window, &mut normal_bounds);
-                    save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
-                }
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Focused(focused),
-                ..
-            } => {
-                sync_tray_toggle_label(&window, &tray_toggle_item);
-                let sidebar_metrics = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
-                let scrapers_on = should_enable_unified_scrapers(
-                    &window,
-                    active_tab,
-                    sidebar_metrics,
-                    is_active_service_collapsed(active_service, &messenger, &zalo),
-                );
-                sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
-                sync_unified_service_scrapers(&mut unified, &messenger, &zalo, scrapers_on, false);
-
-                if focused {
-                    visibility_sync_deadline = None;
-                    if active_tab == ViewTab::Unified && !is_smoke_test {
-                        let now = Instant::now();
-                        let should_refresh = last_focus_refresh.is_none_or(|prev| {
-                            now.duration_since(prev) >= Duration::from_millis(1500)
-                        });
-                        if should_refresh {
-                            last_focus_refresh = Some(now);
-                            let script =
-                                "window.__chathubRefreshUnified && window.__chathubRefreshUnified();";
-                            if !messenger.deferred_load {
-                                let _ = messenger.webview.evaluate_script(script);
+                if window_id == main_window_id {
+                    match win_event {
+                        WindowEvent::CloseRequested => {
+                            save_deadline = None;
+                            if !is_smoke_test {
+                                save_window_state(
+                                    &window,
+                                    &mut normal_bounds,
+                                    active_service,
+                                    active_tab == ViewTab::Unified,
+                                    notifications_enabled,
+                                );
                             }
-                            if !zalo.deferred_load {
-                                let _ = zalo.webview.evaluate_script(script);
+                            if cfg!(target_os = "macos") && !is_quitting {
+                                window.set_visible(false);
+                                tray_toggle_item.set_text("Hiện ChatHub");
+                                sync_service_active_states(
+                                    &window,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                );
+                                sync_unified_service_scrapers(
+                                    &mut unified,
+                                    &messenger,
+                                    &zalo,
+                                    false,
+                                    false,
+                                );
+                            } else {
+                                should_exit = true;
                             }
                         }
+                        WindowEvent::Resized(_) => {
+                            let (new_topbar_rect, new_content_rect) =
+                                compute_layout_rects(&window);
+                            let _ = topbar_webview.set_bounds(new_topbar_rect);
+                            match active_service {
+                                ServiceId::Messenger => {
+                                    let _ = messenger.webview.set_bounds(new_content_rect);
+                                    messenger.needs_bounds_sync = false;
+                                    zalo.needs_bounds_sync = true;
+                                }
+                                ServiceId::Zalo => {
+                                    let _ = zalo.webview.set_bounds(new_content_rect);
+                                    zalo.needs_bounds_sync = false;
+                                    messenger.needs_bounds_sync = true;
+                                }
+                            }
+                            let sidebar_w =
+                                compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                            sync_unified_overlay(
+                                &window,
+                                &mut unified,
+                                active_tab,
+                                is_active_service_overlay_blocked(
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                ),
+                                sidebar_w,
+                            );
+                            let scrapers_on = should_enable_unified_scrapers(
+                                &window,
+                                active_tab,
+                                sidebar_w,
+                                is_active_service_collapsed(active_service, &messenger, &zalo),
+                            );
+                            sync_unified_service_scrapers(
+                                &mut unified,
+                                &messenger,
+                                &zalo,
+                                scrapers_on,
+                                false,
+                            );
+                            if !is_smoke_test {
+                                capture_normal_bounds(&window, &mut normal_bounds);
+                                save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                            }
+                        }
+                        WindowEvent::ScaleFactorChanged {
+                            scale_factor,
+                            new_inner_size,
+                        } => {
+                            let logical_size: LogicalSize<f64> =
+                                new_inner_size.to_logical(scale_factor);
+                            let (new_topbar_rect, new_content_rect) =
+                                compute_layout_rects_for_size(logical_size);
+                            let _ = topbar_webview.set_bounds(new_topbar_rect);
+                            match active_service {
+                                ServiceId::Messenger => {
+                                    let _ = messenger.webview.set_bounds(new_content_rect);
+                                    messenger.needs_bounds_sync = false;
+                                    zalo.needs_bounds_sync = true;
+                                }
+                                ServiceId::Zalo => {
+                                    let _ = zalo.webview.set_bounds(new_content_rect);
+                                    zalo.needs_bounds_sync = false;
+                                    messenger.needs_bounds_sync = true;
+                                }
+                            }
+                            let sidebar_w =
+                                compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                            let (overlay_rect, can_show) =
+                                compute_unified_sidebar_rect_for_size(logical_size, sidebar_w);
+                            sync_unified_overlay_for_rect(
+                                &mut unified,
+                                overlay_rect,
+                                can_show,
+                                active_tab,
+                                is_active_service_overlay_blocked(
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                ),
+                            );
+                            let scrapers_on = should_enable_unified_scrapers_for_size(
+                                &window,
+                                logical_size,
+                                active_tab,
+                                sidebar_w,
+                                is_active_service_collapsed(active_service, &messenger, &zalo),
+                            );
+                            sync_unified_service_scrapers(
+                                &mut unified,
+                                &messenger,
+                                &zalo,
+                                scrapers_on,
+                                false,
+                            );
+                            if !is_smoke_test {
+                                capture_normal_bounds(&window, &mut normal_bounds);
+                                save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                            }
+                        }
+                        WindowEvent::Moved(_) => {
+                            if !is_smoke_test {
+                                capture_normal_bounds(&window, &mut normal_bounds);
+                                save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                            }
+                        }
+                        WindowEvent::Focused(focused) => {
+                            sync_tray_toggle_label(&window, &tray_toggle_item);
+                            let sidebar_metrics =
+                                compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                            let scrapers_on = should_enable_unified_scrapers(
+                                &window,
+                                active_tab,
+                                sidebar_metrics,
+                                is_active_service_collapsed(active_service, &messenger, &zalo),
+                            );
+                            sync_service_active_states(
+                                &window,
+                                active_tab,
+                                active_service,
+                                &messenger,
+                                &zalo,
+                            );
+                            sync_unified_service_scrapers(
+                                &mut unified,
+                                &messenger,
+                                &zalo,
+                                scrapers_on,
+                                false,
+                            );
+
+                            if focused {
+                                visibility_sync_deadline = None;
+                                if active_tab == ViewTab::Unified && !is_smoke_test {
+                                    let now = Instant::now();
+                                    let should_refresh = last_focus_refresh.is_none_or(|prev| {
+                                        now.duration_since(prev) >= Duration::from_millis(1500)
+                                    });
+                                    if should_refresh {
+                                        last_focus_refresh = Some(now);
+                                        let script = "window.__chathubRefreshUnified && window.__chathubRefreshUnified();";
+                                        if !messenger.deferred_load {
+                                            let _ = messenger.webview.evaluate_script(script);
+                                        }
+                                        if !zalo.deferred_load {
+                                            let _ = zalo.webview.evaluate_script(script);
+                                        }
+                                    }
+                                }
+                            } else if !is_smoke_test {
+                                // On macOS, Cmd+H (NSApp.hide) and Cmd+M (miniaturize) complete slightly after
+                                // windowDidResignKey; re-check visibility once after 350ms so hidden/minimized
+                                // windows reliably pause background pollers while side-by-side windows stay live.
+                                visibility_sync_deadline =
+                                    Some(Instant::now() + VISIBILITY_SYNC_DELAY);
+                            }
+                        }
+                        _ => {}
                     }
-                } else if !is_smoke_test {
-                    // On macOS, Cmd+H (NSApp.hide) and Cmd+M (miniaturize) complete slightly after
-                    // windowDidResignKey; re-check visibility once after 350ms so hidden/minimized
-                    // windows reliably pause background pollers while side-by-side windows stay live.
-                    visibility_sync_deadline = Some(Instant::now() + VISIBILITY_SYNC_DELAY);
+                } else if viewer_store.viewers.contains_key(&window_id) {
+                    match win_event {
+                        WindowEvent::CloseRequested => {
+                            viewer_store.close_viewer(window_id, &window);
+                        }
+                        WindowEvent::Moved(phys_pos) => {
+                            if let Some(rt) = viewer_store.viewers.get_mut(&window_id) {
+                                let scale = rt.window.scale_factor();
+                                let pos: LogicalPosition<f64> = phys_pos.to_logical(scale);
+                                let now = Instant::now();
+                                if rt.suppress_moved_until.is_some_and(|until| now <= until) {
+                                    rt.last_programmatic_pos = Some(pos);
+                                } else {
+                                    rt.suppress_moved_until = None;
+                                    let is_programmatic = rt.last_programmatic_pos.is_some_and(|p| {
+                                        (p.x - pos.x).abs() <= 4.0 && (p.y - pos.y).abs() <= 4.0
+                                    });
+                                    if !is_programmatic {
+                                        rt.user_moved = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             Event::Reopen { .. } => {
@@ -2757,7 +3428,214 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
                     }
                 }
-                UserEvent::MenuAction(action) => match action {
+                UserEvent::OpenImagePreview {
+                    service,
+                    source,
+                    title_hint,
+                } => match source {
+                    ImagePreviewSource::Base64(raw_b64) => {
+                        let stripped = strip_data_url_base64(&raw_b64);
+                        if let Ok(bytes) = decode_base64(stripped) {
+                            next_preview_request_id = next_preview_request_id.wrapping_add(1);
+                            let image_id = generate_ipc_token();
+                            if let Ok(validated) = write_preview_image_bytes(&bytes, &image_id) {
+                                viewer_store.open_validated(
+                                    validated,
+                                    service,
+                                    title_hint,
+                                    event_loop_target,
+                                    &window,
+                                    &proxy,
+                                );
+                            }
+                        }
+                    }
+                    ImagePreviewSource::RemoteUrl(url) => {
+                        if is_allowed_image_preview_url(service, &url) {
+                            next_preview_request_id = next_preview_request_id.wrapping_add(1);
+                            let req_id = next_preview_request_id;
+                            let nonce = generate_ipc_token();
+                            if let Ok(tmp_path) = allocate_preview_temp_path(req_id, &nonce) {
+                                let rt = match service {
+                                    ServiceId::Messenger => &messenger,
+                                    ServiceId::Zalo => &zalo,
+                                };
+                                let started = start_preview_download_url(
+                                    &rt.webview,
+                                    rt.mac_handles.as_ref(),
+                                    req_id,
+                                    service,
+                                    &url,
+                                    tmp_path.clone(),
+                                    title_hint,
+                                );
+                                if !started {
+                                    let _ = std::fs::remove_file(&tmp_path);
+                                }
+                            }
+                        }
+                    }
+                },
+                UserEvent::PreviewDownloadCompleted(result) => {
+                    if debug_log_enabled() {
+                        eprintln!(
+                            "[chathub:{:?}] PREVIEW_DOWNLOAD_DONE req={} ok={}",
+                            result.service, result.request_id, result.success
+                        );
+                    }
+                    let is_stale = result.request_id != next_preview_request_id;
+                    if !result.success || is_stale {
+                        let _ = std::fs::remove_file(&result.temp_path);
+                    } else {
+                        let new_id = generate_ipc_token();
+                        if let Ok(validated) =
+                            validate_and_finalize_downloaded_preview(&result.temp_path, &new_id)
+                        {
+                            viewer_store.open_validated(
+                                validated,
+                                result.service,
+                                result.title_hint,
+                                event_loop_target,
+                                &window,
+                                &proxy,
+                            );
+                        }
+                    }
+                }
+                UserEvent::ImageViewerReady(win_id) => {
+                    if let Some(rt) = viewer_store.viewers.get_mut(&win_id) {
+                        rt.ready = true;
+                        if let Some(payload) = rt.pending_payload.take() {
+                            eval_viewer_load_image(&rt.webview, &payload);
+                        }
+                    }
+                }
+                UserEvent::ImageViewerTogglePin(win_id) => {
+                    if let Some(rt) = viewer_store.viewers.get_mut(&win_id) {
+                        rt.pinned = !rt.pinned;
+                        rt.window.set_always_on_top(rt.pinned);
+                        let script = format!(
+                            "window.__chathubSetPinned && window.__chathubSetPinned({});",
+                            rt.pinned
+                        );
+                        let _ = rt.webview.evaluate_script(&script);
+                        let msg = if rt.pinned {
+                            "Đã ghim nổi trên cùng"
+                        } else {
+                            "Đã bỏ ghim"
+                        };
+                        eval_viewer_toast(&rt.webview, msg, false);
+                    }
+                }
+                UserEvent::ImageViewerCopy(win_id) => {
+                    if let Some(rt) = viewer_store.viewers.get(&win_id) {
+                        if copy_image_file_to_pasteboard(&rt.file_path) {
+                            eval_viewer_toast(&rt.webview, "Đã sao chép ảnh", false);
+                        } else {
+                            eval_viewer_toast(&rt.webview, "Không thể sao chép ảnh", true);
+                        }
+                    }
+                }
+                UserEvent::ImageViewerSave(win_id) => {
+                    if let Some(rt) = viewer_store.viewers.get(&win_id) {
+                        let suggested = build_viewer_save_name(rt.service, &rt.title);
+                        match save_preview_image_to_downloads(&rt.file_path, &suggested) {
+                            Ok(saved_name) => {
+                                eval_viewer_toast(
+                                    &rt.webview,
+                                    &format!("Đã lưu {saved_name} vào Downloads"),
+                                    false,
+                                );
+                            }
+                            Err(_) => {
+                                eval_viewer_toast(
+                                    &rt.webview,
+                                    "Không thể lưu ảnh vào Downloads",
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                UserEvent::ImageViewerOpenPreviewApp(win_id) => {
+                    if let Some(rt) = viewer_store.viewers.get_mut(&win_id) {
+                        match open_preview_image_in_mac_preview(&rt.file_path) {
+                            Ok(()) => {
+                                rt.handed_to_preview = true;
+                                eval_viewer_toast(&rt.webview, "Đã mở bằng Preview", false);
+                            }
+                            Err(_) => {
+                                eval_viewer_toast(&rt.webview, "Không thể mở Preview", true);
+                            }
+                        }
+                    }
+                }
+                UserEvent::ImageViewerClose(win_id) => {
+                    viewer_store.close_viewer(win_id, &window);
+                }
+                UserEvent::ImageViewerDimensions(win_id, img_w, img_h) => {
+                    if let Some(rt) = viewer_store.viewers.get_mut(&win_id) {
+                        if rt.needs_dimension_fit && img_w > 0 && img_h > 0 {
+                            rt.needs_dimension_fit = false;
+                            let monitor_handle = rt
+                                .window
+                                .current_monitor()
+                                .or_else(|| window.current_monitor());
+                            let new_size = compute_viewer_window_size(
+                                Some(img_w),
+                                Some(img_h),
+                                monitor_handle.as_ref(),
+                            );
+                            resize_and_position_existing_viewer(rt, new_size, &window, true);
+                        }
+                    }
+                }
+                UserEvent::MenuAction(action) => {
+                    let focused_viewer_id = viewer_store
+                        .viewers
+                        .iter()
+                        .find(|(_, rt)| rt.window.is_focused())
+                        .map(|(&id, _)| id);
+
+                    let viewer_handled = if let Some(viewer_id) = focused_viewer_id {
+                        match action {
+                            MenuAction::ZoomIn => {
+                                if let Some(rt) = viewer_store.viewers.get(&viewer_id) {
+                                    let _ = rt.webview.evaluate_script(
+                                        "window.__chathubViewerZoom && window.__chathubViewerZoom('in');",
+                                    );
+                                }
+                                true
+                            }
+                            MenuAction::ZoomOut => {
+                                if let Some(rt) = viewer_store.viewers.get(&viewer_id) {
+                                    let _ = rt.webview.evaluate_script(
+                                        "window.__chathubViewerZoom && window.__chathubViewerZoom('out');",
+                                    );
+                                }
+                                true
+                            }
+                            MenuAction::ZoomReset => {
+                                if let Some(rt) = viewer_store.viewers.get(&viewer_id) {
+                                    let _ = rt.webview.evaluate_script(
+                                        "window.__chathubViewerZoom && window.__chathubViewerZoom('reset');",
+                                    );
+                                }
+                                true
+                            }
+                            MenuAction::Reload
+                            | MenuAction::ToggleInfoPanel
+                            | MenuAction::ToggleZaloRail
+                            | MenuAction::GoBack
+                            | MenuAction::GoForward => true,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !viewer_handled {
+                        match action {
                     MenuAction::ToggleVisible => {
                         let _ = proxy.send_event(UserEvent::TrayToggle);
                     }
@@ -2990,6 +3868,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     MenuAction::Quit => {
                         is_quitting = true;
                         save_deadline = None;
+                        viewer_store.shutdown_all(!is_smoke_test);
                         if !is_smoke_test {
                             save_window_state(
                                 &window,
@@ -3001,7 +3880,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         should_exit = true;
                     }
-                },
+                        }
+                    }
+                }
                 UserEvent::SystemWake => {
                     let now = Instant::now();
                     let debounced = last_system_wake
@@ -3029,6 +3910,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Event::LoopDestroyed if !is_smoke_test => {
+                viewer_store.shutdown_all(true);
                 save_window_state(
                     &window,
                     &mut normal_bounds,
@@ -3259,6 +4141,31 @@ mod tests {
             ServiceId::Zalo,
             "notify",
             "http://chat.zalo.me/"
+        ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "open_image_preview",
+            "https://www.facebook.com/messages/t/12345"
+        ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "open_image_preview",
+            "https://chat.zalo.me/"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "open_image_preview",
+            "https://chat.zalo.me/"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "open_image_preview",
+            "about:blank"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "open_image_preview",
+            "http://www.facebook.com/messages/"
         ));
     }
 
