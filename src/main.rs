@@ -1,5 +1,6 @@
 mod dock;
 mod menu;
+mod notify;
 mod service;
 mod unified;
 mod url_guard;
@@ -127,6 +128,8 @@ enum UserEvent {
     },
     OpenExternal(ServiceId, String),
     RetryLoad(ServiceId),
+    IncomingNotification(notify::IncomingNotification),
+    NotificationClicked(notify::NotificationClickTarget),
     MenuAction(MenuAction),
     TrayToggle,
     SystemWake,
@@ -149,6 +152,11 @@ struct IpcMessage {
     threads: Option<Vec<RawThreadItem>>,
     thread_id: Option<String>,
     title: Option<String>,
+    body: Option<String>,
+    source: Option<String>,
+    tag: Option<String>,
+    active_thread_id: Option<String>,
+    active_thread_title: Option<String>,
     query: Option<String>,
 }
 
@@ -361,7 +369,8 @@ fn is_ipc_origin_allowed(service: ServiceId, action: &str, uri: &str) -> bool {
         | "unread_count"
         | "connection_state"
         | "threads_snapshot"
-        | "overlay_yield" => is_service_trusted_origin(service, uri),
+        | "overlay_yield"
+        | "notify" => is_service_trusted_origin(service, uri),
         "sidebar_width" => {
             service == ServiceId::Messenger && is_service_trusted_origin(service, uri)
         }
@@ -611,6 +620,24 @@ fn build_service_runtime(
                                 yielded,
                             });
                         }
+                    }
+                    "notify" => {
+                        let source = notify::NotificationSource::from_str_opt(msg.source.as_deref());
+                        if debug_log_enabled() {
+                            eprintln!("[chathub:{service:?}] NOTIFY source={source:?}");
+                        }
+                        let _ = ipc_proxy.send_event(UserEvent::IncomingNotification(
+                            notify::IncomingNotification {
+                                service,
+                                source,
+                                title: msg.title.unwrap_or_default(),
+                                body: msg.body.unwrap_or_default(),
+                                thread_id: msg.thread_id,
+                                tag: msg.tag,
+                                active_thread_id: msg.active_thread_id,
+                                active_thread_title: msg.active_thread_title,
+                            },
+                        ));
                     }
                     _ => {}
                 }
@@ -951,6 +978,31 @@ fn run_smoke_test_guards() -> bool {
     let sanitized = sanitize_download_path(&tmp_dir, "../../evil.pdf");
     let token_a = generate_ipc_token();
     let token_b = generate_ipc_token();
+    let unbundled_notify_safe = if notify::has_app_bundle_identifier() {
+        true
+    } else {
+        notify::install_notification_center(|_| {}).is_none()
+    };
+    let mut notify_smoke = notify::NotificationCoordinator::new(true);
+    let notify_emits = matches!(
+        notify_smoke.evaluate_at(
+            notify::IncomingNotification {
+                service: ServiceId::Messenger,
+                source: notify::NotificationSource::Web,
+                title: "Smoke".to_string(),
+                body: "Ping".to_string(),
+                thread_id: Some("/messages/t/1".to_string()),
+                tag: None,
+                active_thread_id: None,
+                active_thread_title: None,
+            },
+            ServiceId::Zalo,
+            false,
+            false,
+            Instant::now(),
+        ),
+        notify::NotificationDecision::Emit(_)
+    );
 
     allowed.iter().all(|u| is_allowed_in_app_url(u))
         && is_chat_page_url("https://www.facebook.com/messages/")
@@ -962,6 +1014,15 @@ fn run_smoke_test_guards() -> bool {
         && is_zalo_download_url("https://f-dl.zdn.vn/file/report.pdf")
         && safe_external_url("https://www.fbsbx.com/test").is_none()
         && safe_external_url_for(ServiceId::Zalo, "https://example.com").is_some()
+        && is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "notify",
+            "https://www.facebook.com/messages/",
+        )
+        && is_ipc_origin_allowed(ServiceId::Zalo, "notify", "https://chat.zalo.me/")
+        && !is_ipc_origin_allowed(ServiceId::Zalo, "notify", "about:blank")
+        && unbundled_notify_safe
+        && notify_emits
         && blocked
             .iter()
             .all(|u| !is_allowed_in_app_url(u) && is_blocked_facebook_nav_url(u))
@@ -990,6 +1051,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_state = load_window_state(&monitors);
     let mut normal_bounds: WindowBounds = initial_state.normal_bounds();
     let mut active_service = initial_state.active_service;
+    let mut notifications_enabled = initial_state.notifications_enabled;
     let mut active_tab = if initial_state.unified_mode {
         ViewTab::Unified
     } else {
@@ -1023,7 +1085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Build macOS application menu + tray menu
-    let menus = build_menus();
+    let menus = build_menus(notifications_enabled);
     #[cfg(target_os = "macos")]
     menus.app_menu.init_for_nsapp();
 
@@ -1249,6 +1311,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = wake_proxy.send_event(UserEvent::SystemWake);
         })
     };
+    let mut notification_coordinator = notify::NotificationCoordinator::new(notifications_enabled);
+    let native_notifier = if is_smoke_test {
+        None
+    } else {
+        let click_proxy = proxy.clone();
+        let guard = notify::install_notification_center(move |target| {
+            let _ = click_proxy.send_event(UserEvent::NotificationClicked(target));
+        });
+        if let Some(ref notifier) = guard {
+            notifier.request_authorization();
+        }
+        guard
+    };
+    let mut pending_open_thread: Option<(ServiceId, String, String)> = None;
 
     let mut is_quitting = false;
     let mut zoom_level: f64 = 1.0;
@@ -1268,10 +1344,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut messenger_sidebar_width: Option<u32> = None;
 
     let tray_toggle_item = menus.tray_toggle_item;
+    let app_notifications_item = menus.app_notifications_item;
+    let tray_notifications_item = menus.tray_notifications_item;
 
     event_loop.run(move |event, _, control_flow| {
         let _keep_app_nap_guard = &_app_nap_guard;
         let _keep_wake_observer_guard = &_wake_observer_guard;
+        let _keep_native_notifier = &native_notifier;
         let mut should_exit = false;
 
         match event {
@@ -1286,6 +1365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &mut normal_bounds,
                         active_service,
                         active_tab == ViewTab::Unified,
+                        notifications_enabled,
                     );
                 }
                 if cfg!(target_os = "macos") && !is_quitting {
@@ -1543,6 +1623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         warmup_deadline = None;
                     }
                     if prev_tab != active_tab || prev_service != active_service {
+                        pending_open_thread = None;
                         unified.aggregator.clear_active_override();
                     }
 
@@ -1606,6 +1687,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread_id,
                     title,
                 } => {
+                    pending_open_thread = None;
                     let prev_service = active_service;
                     active_service = service;
 
@@ -1843,6 +1925,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 UserEvent::PageLoadFinished { service, url } => {
                     if is_trusted_page_url(service, &url) {
+                        notification_coordinator.mark_service_loaded(service);
                         let rt = match service {
                             ServiceId::Messenger => &mut messenger,
                             ServiceId::Zalo => &mut zalo,
@@ -1853,6 +1936,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rt.expecting_manual_load = false;
                         rt.deferred_load = false;
                         rt.overlay_yielded = false;
+                        if pending_open_thread
+                            .as_ref()
+                            .is_some_and(|(pending_svc, _, _)| *pending_svc == service)
+                        {
+                            if let Some((_, pending_tid, pending_title)) =
+                                pending_open_thread.take()
+                            {
+                                if let (Ok(id_json), Ok(title_json)) = (
+                                    serde_json::to_string(&pending_tid),
+                                    serde_json::to_string(&pending_title),
+                                ) {
+                                    let script = format!(
+                                        "window.__chathubOpenThread && window.__chathubOpenThread({id_json}, {title_json});"
+                                    );
+                                    let _ = rt.webview.evaluate_script(&script);
+                                }
+                            }
+                        }
                         sync_topbar_ui(
                             &topbar_webview,
                             &mut last_topbar_state,
@@ -2341,6 +2442,175 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = open::that_detached(ext);
                     }
                 }
+                UserEvent::IncomingNotification(incoming) => {
+                    let visible = is_app_window_visible(&window);
+                    let focused = window.is_focused();
+                    match notification_coordinator.evaluate(
+                        incoming,
+                        active_service,
+                        visible,
+                        focused,
+                    ) {
+                        notify::NotificationDecision::Emit(dispatch) => {
+                            if debug_log_enabled() {
+                                eprintln!(
+                                    "[chathub:{:?}] NOTIFY_EMIT summary={}",
+                                    dispatch.service, dispatch.is_summary
+                                );
+                            }
+                            if let Some(ref notifier) = native_notifier {
+                                notifier.post_notification(&dispatch);
+                            }
+                        }
+                        notify::NotificationDecision::Suppress(reason) => {
+                            if debug_log_enabled() {
+                                eprintln!("[chathub] NOTIFY_SUPPRESS reason={reason:?}");
+                            }
+                        }
+                    }
+                }
+                UserEvent::NotificationClicked(click) => {
+                    let was_hidden = !is_app_window_visible(&window);
+                    unhide_nsapp();
+                    if window.is_minimized() {
+                        window.set_minimized(false);
+                    }
+                    window.set_visible(true);
+                    window.set_focus();
+                    tray_toggle_item.set_text("Ẩn ChatHub");
+
+                    let prev_tab = active_tab;
+                    let prev_service = active_service;
+                    active_service = click.service;
+                    if active_tab != ViewTab::Unified {
+                        active_tab = match click.service {
+                            ServiceId::Messenger => ViewTab::Messenger,
+                            ServiceId::Zalo => ViewTab::Zalo,
+                        };
+                    }
+
+                    let target_needs_bounds = match active_service {
+                        ServiceId::Messenger => messenger.needs_bounds_sync,
+                        ServiceId::Zalo => zalo.needs_bounds_sync,
+                    };
+                    if target_needs_bounds {
+                        let (_, content_rect) = compute_layout_rects(&window);
+                        match active_service {
+                            ServiceId::Messenger => {
+                                sync_bounds_if_needed(&mut messenger, content_rect)
+                            }
+                            ServiceId::Zalo => sync_bounds_if_needed(&mut zalo, content_rect),
+                        }
+                    }
+
+                    let triggered_deferred_load = match active_service {
+                        ServiceId::Messenger => {
+                            let started = ensure_service_loaded(&mut messenger);
+                            if prev_service != ServiceId::Messenger {
+                                let _ = messenger.webview.set_visible(true);
+                                let _ = zalo.webview.set_visible(false);
+                            }
+                            let _ = messenger.webview.focus();
+                            started
+                        }
+                        ServiceId::Zalo => {
+                            let started = ensure_service_loaded(&mut zalo);
+                            if prev_service != ServiceId::Zalo {
+                                let _ = zalo.webview.set_visible(true);
+                                let _ = messenger.webview.set_visible(false);
+                            }
+                            let _ = zalo.webview.focus();
+                            started
+                        }
+                    };
+
+                    if !messenger.deferred_load && !zalo.deferred_load {
+                        warmup_deadline = None;
+                    }
+
+                    let target_thread_id = click.thread_id.unwrap_or_default();
+                    let target_title = click.title;
+                    if !target_thread_id.is_empty() || !target_title.is_empty() {
+                        if triggered_deferred_load {
+                            pending_open_thread = Some((
+                                click.service,
+                                target_thread_id.clone(),
+                                target_title,
+                            ));
+                        } else {
+                            pending_open_thread = None;
+                            if let (Ok(id_json), Ok(title_json)) = (
+                                serde_json::to_string(&target_thread_id),
+                                serde_json::to_string(&target_title),
+                            ) {
+                                let script = format!(
+                                    "window.__chathubOpenThread && window.__chathubOpenThread({id_json}, {title_json});"
+                                );
+                                let target_rt = match active_service {
+                                    ServiceId::Messenger => &messenger,
+                                    ServiceId::Zalo => &zalo,
+                                };
+                                let _ = target_rt.webview.evaluate_script(&script);
+                            }
+                        }
+                        if !target_thread_id.is_empty() {
+                            unified
+                                .aggregator
+                                .set_active_selection(click.service, target_thread_id);
+                        }
+                    } else {
+                        pending_open_thread = None;
+                        if prev_tab != active_tab || prev_service != active_service {
+                            unified.aggregator.clear_active_override();
+                        }
+                    }
+
+                    let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                    sync_unified_overlay(
+                        &window,
+                        &mut unified,
+                        active_tab,
+                        is_active_service_overlay_blocked(active_service, &messenger, &zalo),
+                        sidebar_w,
+                    );
+                    let scrapers_on = should_enable_unified_scrapers(
+                        &window,
+                        active_tab,
+                        sidebar_w,
+                        is_active_service_collapsed(active_service, &messenger, &zalo),
+                    );
+                    sync_unified_service_scrapers(
+                        &mut unified,
+                        &messenger,
+                        &zalo,
+                        scrapers_on,
+                        prev_tab != active_tab || was_hidden,
+                    );
+                    if active_tab == ViewTab::Unified {
+                        sync_unified_sidebar_data(
+                            &mut unified,
+                            active_service,
+                            &messenger,
+                            &zalo,
+                            false,
+                        );
+                    }
+                    window.set_title(&format!("ChatHub — {}", active_tab.display_name()));
+                    sync_topbar_ui(
+                        &topbar_webview,
+                        &mut last_topbar_state,
+                        active_tab,
+                        active_service,
+                        &messenger,
+                        &zalo,
+                        false,
+                    );
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
+                    if !is_smoke_test && (prev_tab != active_tab || prev_service != active_service)
+                    {
+                        save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                    }
+                }
                 UserEvent::TrayToggle => {
                     if is_app_window_visible(&window) && window.is_focused() {
                         window.set_visible(false);
@@ -2423,6 +2693,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 UserEvent::LogoutDataCleared(service) => {
+                    if pending_open_thread
+                        .as_ref()
+                        .is_some_and(|(pending_svc, _, _)| *pending_svc == service)
+                    {
+                        pending_open_thread = None;
+                    }
                     let rt = match service {
                         ServiceId::Messenger => &mut messenger,
                         ServiceId::Zalo => &mut zalo,
@@ -2604,6 +2880,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = zalo.webview.focus();
                         }
                     }
+                    MenuAction::ToggleNotifications => {
+                        notifications_enabled = !notifications_enabled;
+                        notification_coordinator.set_enabled(notifications_enabled);
+                        app_notifications_item.set_checked(notifications_enabled);
+                        tray_notifications_item.set_checked(notifications_enabled);
+                        if !is_smoke_test {
+                            save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                        }
+                    }
                     MenuAction::GoBack => {
                         let rt = match active_service {
                             ServiceId::Messenger => &messenger,
@@ -2711,6 +2996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &mut normal_bounds,
                                 active_service,
                                 active_tab == ViewTab::Unified,
+                                notifications_enabled,
                             );
                         }
                         should_exit = true;
@@ -2722,6 +3008,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .is_some_and(|prev| now.duration_since(prev) < SYSTEM_WAKE_DEBOUNCE);
                     if !debounced {
                         last_system_wake = Some(now);
+                        notification_coordinator.mark_system_wake();
                         let wake_script =
                             "window.__chathubOnSystemWake && window.__chathubOnSystemWake();";
                         if !messenger.deferred_load && !messenger.is_offline_page {
@@ -2747,6 +3034,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut normal_bounds,
                     active_service,
                     active_tab == ViewTab::Unified,
+                    notifications_enabled,
                 );
             }
             _ => {}
@@ -2765,6 +3053,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &mut normal_bounds,
                             active_service,
                             active_tab == ViewTab::Unified,
+                            notifications_enabled,
                         );
                     }
                     if messenger.needs_bounds_sync || zalo.needs_bounds_sync {
@@ -2945,6 +3234,31 @@ mod tests {
             ServiceId::Messenger,
             "overlay_yield",
             "http://www.facebook.com/messages/"
+        ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "notify",
+            "https://www.facebook.com/messages/"
+        ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "notify",
+            "https://chat.zalo.me/"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "notify",
+            "https://chat.zalo.me/"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "notify",
+            "about:blank"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "notify",
+            "http://chat.zalo.me/"
         ));
     }
 

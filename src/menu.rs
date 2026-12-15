@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
-use tray_icon::menu::{AboutMetadata, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    AboutMetadata, CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 
 use crate::service::ServiceId;
 use crate::unified::ViewTab;
@@ -14,6 +16,7 @@ pub enum MenuAction {
     Reload,
     ToggleInfoPanel,
     ToggleZaloRail,
+    ToggleNotifications,
     GoBack,
     GoForward,
     ZoomIn,
@@ -27,6 +30,8 @@ pub struct AppMenus {
     pub app_menu: Menu,
     pub tray_menu: Menu,
     pub tray_toggle_item: MenuItem,
+    pub app_notifications_item: CheckMenuItem,
+    pub tray_notifications_item: CheckMenuItem,
     pub actions: HashMap<MenuId, MenuAction>,
 }
 
@@ -38,7 +43,7 @@ fn cmd_shift_accel(code: Code) -> Option<Accelerator> {
     Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, code))
 }
 
-pub fn build_menus() -> AppMenus {
+pub fn build_menus(notifications_enabled: bool) -> AppMenus {
     let mut actions = HashMap::new();
 
     // Application menu (macOS top menu bar)
@@ -51,9 +56,15 @@ pub fn build_menus() -> AppMenus {
         ..Default::default()
     };
 
+    let app_notifications_item =
+        CheckMenuItem::new("Thông báo tin nhắn", true, notifications_enabled, None);
     let app_logout_messenger = MenuItem::new("Đăng xuất Messenger...", true, None);
     let app_logout_zalo = MenuItem::new("Đăng xuất Zalo...", true, None);
     let app_quit = MenuItem::new("Thoát ChatHub", true, cmd_accel(Code::KeyQ));
+    actions.insert(
+        app_notifications_item.id().clone(),
+        MenuAction::ToggleNotifications,
+    );
     actions.insert(
         app_logout_messenger.id().clone(),
         MenuAction::Logout(ServiceId::Messenger),
@@ -75,6 +86,8 @@ pub fn build_menus() -> AppMenus {
             &PredefinedMenuItem::hide(Some("Ẩn ChatHub")),
             &PredefinedMenuItem::hide_others(Some("Ẩn các ứng dụng khác")),
             &PredefinedMenuItem::show_all(Some("Hiện tất cả")),
+            &PredefinedMenuItem::separator(),
+            &app_notifications_item,
             &PredefinedMenuItem::separator(),
             &app_logout_messenger,
             &app_logout_zalo,
@@ -211,6 +224,8 @@ pub fn build_menus() -> AppMenus {
     let tray_messenger = MenuItem::new("Mở Messenger", true, None);
     let tray_zalo = MenuItem::new("Mở Zalo", true, None);
     let tray_reload = MenuItem::new("Tải lại tab hiện tại", true, None);
+    let tray_notifications_item =
+        CheckMenuItem::new("Thông báo tin nhắn", true, notifications_enabled, None);
     let tray_logout_messenger = MenuItem::new("Đăng xuất Messenger...", true, None);
     let tray_logout_zalo = MenuItem::new("Đăng xuất Zalo...", true, None);
     let tray_quit = MenuItem::new("Thoát ChatHub", true, None);
@@ -230,6 +245,10 @@ pub fn build_menus() -> AppMenus {
     );
     actions.insert(tray_reload.id().clone(), MenuAction::Reload);
     actions.insert(
+        tray_notifications_item.id().clone(),
+        MenuAction::ToggleNotifications,
+    );
+    actions.insert(
         tray_logout_messenger.id().clone(),
         MenuAction::Logout(ServiceId::Messenger),
     );
@@ -248,6 +267,8 @@ pub fn build_menus() -> AppMenus {
             &tray_zalo,
             &tray_reload,
             &PredefinedMenuItem::separator(),
+            &tray_notifications_item,
+            &PredefinedMenuItem::separator(),
             &tray_logout_messenger,
             &tray_logout_zalo,
             &PredefinedMenuItem::separator(),
@@ -259,6 +280,8 @@ pub fn build_menus() -> AppMenus {
         app_menu,
         tray_menu,
         tray_toggle_item,
+        app_notifications_item,
+        tray_notifications_item,
         actions,
     }
 }

@@ -601,7 +601,7 @@ impl UnifiedAggregator {
     }
 }
 
-fn clamp_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn clamp_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_space = false;
     let mut count = 0usize;

@@ -32,6 +32,10 @@ impl Default for WindowBounds {
     }
 }
 
+fn default_notifications_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowState {
     pub x: Option<i32>,
@@ -43,6 +47,8 @@ pub struct WindowState {
     pub active_service: ServiceId,
     #[serde(default)]
     pub unified_mode: bool,
+    #[serde(default = "default_notifications_enabled")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for WindowState {
@@ -55,6 +61,7 @@ impl Default for WindowState {
             maximized: false,
             active_service: ServiceId::Messenger,
             unified_mode: false,
+            notifications_enabled: true,
         }
     }
 }
@@ -181,6 +188,7 @@ pub fn save_window_state(
     normal_bounds: &mut WindowBounds,
     active_service: ServiceId,
     unified_mode: bool,
+    notifications_enabled: bool,
 ) {
     let Some(path) = state_file_path() else {
         return;
@@ -196,6 +204,7 @@ pub fn save_window_state(
         maximized: window.is_maximized(),
         active_service,
         unified_mode,
+        notifications_enabled,
     };
 
     let _ = save_window_state_to_path(&path, &state);
@@ -220,6 +229,7 @@ mod tests {
             maximized: true,
             active_service: ServiceId::Zalo,
             unified_mode: true,
+            notifications_enabled: false,
         };
         save_window_state_to_path(&path, &state).unwrap();
         assert!(path.exists());
@@ -233,6 +243,7 @@ mod tests {
         assert!(loaded.maximized);
         assert_eq!(loaded.active_service, ServiceId::Zalo);
         assert!(loaded.unified_mode);
+        assert!(!loaded.notifications_enabled);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -248,7 +259,7 @@ mod tests {
 
         assert_eq!(load_window_state_from_path(&path), None);
 
-        // Legacy JSON without `active_service` field must deserialize to Messenger
+        // Legacy JSON without `active_service` / `notifications_enabled` fields must default safely
         fs::write(
             &path,
             r#"{"x":10,"y":20,"width":1000,"height":700,"maximized":false}"#,
@@ -257,6 +268,7 @@ mod tests {
         let legacy = load_window_state_from_path(&path).unwrap();
         assert_eq!(legacy.active_service, ServiceId::Messenger);
         assert!(!legacy.unified_mode);
+        assert!(legacy.notifications_enabled);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -82,6 +82,350 @@
     return;
   }
 
+  // ---------------------------------------------------------------------------
+  // Layer 1 Native Notification Bridge (Document-Start Web Notification Shim)
+  // ---------------------------------------------------------------------------
+  const THREAD_PATH_RE = /^\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)/i;
+
+  function normalizeThreadPath(rawPath) {
+    const p = String(rawPath || '').trim();
+    if (!p || p === '/') return p;
+    return p.replace(/\/+$/, '');
+  }
+
+  function extractMessengerThreadPathFromValue(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed, window.location.origin);
+      if (THREAD_PATH_RE.test(parsed.pathname)) {
+        return normalizeThreadPath(parsed.pathname);
+      }
+    } catch {}
+    const direct = /\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)[^/?#\s]+/i.exec(trimmed);
+    if (direct) {
+      return normalizeThreadPath(direct[0]);
+    }
+    return '';
+  }
+
+  function normalizeMessengerTitleKey(raw) {
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  }
+
+  function readQuickLinkTitle(linkEl) {
+    if (!linkEl) return '';
+    const walker = document.createTreeWalker(linkEl, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    let scanned = 0;
+    while (node && scanned < 24) {
+      scanned += 1;
+      const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (txt && txt !== '·' && txt !== '•' && txt !== '–' && txt !== '-') {
+        const parent = node.parentElement;
+        if (parent && !parent.closest('button, [role="button"], svg')) {
+          return txt;
+        }
+      }
+      node = walker.nextNode();
+    }
+    return '';
+  }
+
+  function getActiveMessengerThreadMeta() {
+    const id = THREAD_PATH_RE.test(window.location.pathname)
+      ? normalizeThreadPath(window.location.pathname)
+      : '';
+    let title = '';
+
+    if (document.readyState !== 'loading' && isChatPath(window.location.pathname)) {
+      const mainEl =
+        (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+        document.querySelector('div[role="main"]');
+      if (mainEl) {
+        const mainRect = mainEl.getBoundingClientRect();
+        const headerCandidates = mainEl.querySelectorAll(
+          'h1, h2, h3, [role="heading"], a[href]'
+        );
+        const limit = Math.min(headerCandidates.length, 32);
+        for (let i = 0; i < limit; i += 1) {
+          const el = headerCandidates[i];
+          if (!el || el.closest('[role="complementary"]')) continue;
+          const rect = el.getBoundingClientRect();
+          if (
+            rect.width < 12 ||
+            rect.height <= 0 ||
+            rect.height > 52 ||
+            rect.top < 0 ||
+            rect.top > 96 ||
+            rect.left > mainRect.left + mainRect.width * 0.68
+          ) {
+            continue;
+          }
+          if (el.closest('button, [role="button"]') && rect.width <= 48 && rect.height <= 48) {
+            continue;
+          }
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (txt && txt.length <= 100 && !MSG_NOISE_TEXT_RE.test(txt)) {
+            title = txt;
+            break;
+          }
+        }
+      }
+
+      if (!title && id) {
+        const links = queryMessengerThreadLinks();
+        const limit = Math.min(links.length, 25);
+        for (let i = 0; i < limit; i += 1) {
+          try {
+            const p = normalizeThreadPath(
+              new URL(links[i].getAttribute('href') || '', window.location.href).pathname
+            );
+            if (p === id) {
+              title = readQuickLinkTitle(links[i]);
+              break;
+            }
+          } catch {}
+        }
+      }
+    }
+
+    return { id, title };
+  }
+
+  function resolveMessengerThreadIdFromNotification(title, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const data = opts.data && typeof opts.data === 'object' ? opts.data : {};
+    const rawCandidates = [
+      data.url,
+      data.href,
+      data.threadUrl,
+      data.thread_id,
+      data.threadId,
+      opts.tag,
+    ];
+    for (let i = 0; i < rawCandidates.length; i += 1) {
+      const path = extractMessengerThreadPathFromValue(rawCandidates[i]);
+      if (path) return path;
+    }
+
+    if (document.readyState === 'loading') {
+      return '';
+    }
+
+    // Try matching a numeric thread ID in tag/data against rendered sidebar links (preserves E2EE paths).
+    let numericId = '';
+    for (let i = 0; i < rawCandidates.length; i += 1) {
+      const raw = rawCandidates[i];
+      if (typeof raw !== 'string') continue;
+      const m = /\b(\d{8,})\b/.exec(raw);
+      if (m) {
+        numericId = m[1];
+        break;
+      }
+    }
+
+    const links = queryMessengerThreadLinks();
+    const limit = Math.min(links.length, 30);
+    if (numericId) {
+      const suffix = `/${numericId}`;
+      for (let i = 0; i < limit; i += 1) {
+        try {
+          const p = normalizeThreadPath(
+            new URL(links[i].getAttribute('href') || '', window.location.href).pathname
+          );
+          if (THREAD_PATH_RE.test(p) && p.endsWith(suffix)) {
+            return p;
+          }
+        } catch {}
+      }
+    }
+
+    const titleKey = normalizeMessengerTitleKey(title);
+    if (titleKey) {
+      for (let i = 0; i < limit; i += 1) {
+        const link = links[i];
+        const linkTitle = normalizeMessengerTitleKey(readQuickLinkTitle(link));
+        if (linkTitle && linkTitle === titleKey) {
+          try {
+            const p = normalizeThreadPath(
+              new URL(link.getAttribute('href') || '', window.location.href).pathname
+            );
+            if (THREAD_PATH_RE.test(p)) return p;
+          } catch {}
+        }
+      }
+    }
+
+    return '';
+  }
+
+  function dispatchMessengerWebNotification(title, options) {
+    const cleanTitle = title === undefined || title === null ? '' : String(title);
+    const opts = options && typeof options === 'object' ? options : {};
+    const cleanBody = opts.body === undefined || opts.body === null ? '' : String(opts.body);
+    const cleanTag = opts.tag === undefined || opts.tag === null ? '' : String(opts.tag);
+    const activeMeta = getActiveMessengerThreadMeta();
+    const resolvedThreadId = resolveMessengerThreadIdFromNotification(cleanTitle, opts);
+
+    sendIpc({
+      action: 'notify',
+      source: 'web',
+      title: cleanTitle,
+      body: cleanBody,
+      tag: cleanTag || undefined,
+      thread_id: resolvedThreadId || undefined,
+      active_thread_id: activeMeta.id || undefined,
+      active_thread_title: activeMeta.title || undefined,
+    });
+  }
+
+  function installMessengerNotificationShim() {
+    class ChatHubNotification {
+      static get permission() {
+        return 'granted';
+      }
+
+      static get maxActions() {
+        return 0;
+      }
+
+      static requestPermission(callback) {
+        if (typeof callback === 'function') {
+          try {
+            callback('granted');
+          } catch {}
+        }
+        return Promise.resolve('granted');
+      }
+
+      constructor(title, options) {
+        const opts = options && typeof options === 'object' ? options : {};
+        this.title = title === undefined || title === null ? '' : String(title);
+        this.body = opts.body === undefined || opts.body === null ? '' : String(opts.body);
+        this.tag = opts.tag === undefined || opts.tag === null ? '' : String(opts.tag);
+        this.icon = opts.icon === undefined || opts.icon === null ? '' : String(opts.icon);
+        this.data = opts.data !== undefined ? opts.data : null;
+        this.dir = opts.dir || 'auto';
+        this.lang = opts.lang || '';
+        this.silent = Boolean(opts.silent);
+        this.timestamp = Date.now();
+        this.onclick = null;
+        this.onshow = null;
+        this.onclose = null;
+        this.onerror = null;
+        this._listeners = new Map();
+
+        dispatchMessengerWebNotification(this.title, opts);
+      }
+
+      close() {
+        if (typeof this.onclose === 'function') {
+          try {
+            this.onclose(new Event('close'));
+          } catch {}
+        }
+      }
+
+      addEventListener(type, listener) {
+        if (typeof type !== 'string' || typeof listener !== 'function') return;
+        let set = this._listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this._listeners.set(type, set);
+        }
+        set.add(listener);
+      }
+
+      removeEventListener(type, listener) {
+        const set = this._listeners.get(type);
+        if (set) set.delete(listener);
+      }
+
+      dispatchEvent(event) {
+        if (!event || typeof event.type !== 'string') return false;
+        const propHandler = this[`on${event.type}`];
+        if (typeof propHandler === 'function') {
+          try {
+            propHandler.call(this, event);
+          } catch {}
+        }
+        const set = this._listeners.get(event.type);
+        if (set) {
+          for (const fn of Array.from(set)) {
+            try {
+              fn.call(this, event);
+            } catch {}
+          }
+        }
+        return true;
+      }
+    }
+
+    try {
+      Object.defineProperty(window, 'Notification', {
+        value: ChatHubNotification,
+        configurable: true,
+        writable: true,
+      });
+    } catch {
+      try {
+        window.Notification = ChatHubNotification;
+      } catch {}
+    }
+
+    try {
+      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+        const origQuery = navigator.permissions.query.bind(navigator.permissions);
+        const patchedQuery = function query(descriptor) {
+          if (descriptor && descriptor.name === 'notifications') {
+            return Promise.resolve({
+              name: 'notifications',
+              state: 'granted',
+              onchange: null,
+              addEventListener() {},
+              removeEventListener() {},
+              dispatchEvent() {
+                return false;
+              },
+            });
+          }
+          return origQuery(descriptor);
+        };
+        try {
+          Object.defineProperty(navigator.permissions, 'query', {
+            value: patchedQuery,
+            configurable: true,
+            writable: true,
+          });
+        } catch {
+          navigator.permissions.query = patchedQuery;
+        }
+      }
+    } catch {}
+
+    try {
+      if (
+        typeof ServiceWorkerRegistration === 'function' &&
+        ServiceWorkerRegistration.prototype
+      ) {
+        ServiceWorkerRegistration.prototype.showNotification = function showNotification(
+          title,
+          options
+        ) {
+          dispatchMessengerWebNotification(title, options);
+          return Promise.resolve();
+        };
+      }
+    } catch {}
+  }
+
+  installMessengerNotificationShim();
+
   // Document-start media pipeline optimization:
   // 1) Force async off-main-thread bitmap decoding on every <img> before src assignment.
   // 2) Default <video> to preload="metadata" and auto-pause off-screen videos/GIFs via
@@ -1594,6 +1938,7 @@
     threadListObserver = new MutationObserver(() => {
       threadListUnreadDirty = true;
       scheduleUnreadSync(800);
+      scheduleMessengerDomNotifyCheck(400);
       if (unifiedModeActive) {
         scheduleUnifiedScrape(220);
       }
@@ -1605,6 +1950,44 @@
       attributes: true,
       attributeFilter: ['aria-label', 'aria-current'],
     });
+  }
+
+  function ensureMessengerThreadListObserver() {
+    if (!isChatPath(window.location.pathname)) return false;
+    if (observedThreadListRoot && observedThreadListRoot.isConnected) return true;
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    const isSplit = mainLeft >= 180;
+    const links = queryMessengerThreadLinks();
+    const limit = Math.min(links.length, 20);
+    for (let i = 0; i < limit; i += 1) {
+      const link = links[i];
+      const rect = link.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (isSplit && rect.left >= mainLeft) continue;
+      const container = link.closest('[role="navigation"]') || link.closest('[role="grid"]');
+      if (container && container !== mainEl && (!mainEl || !mainEl.contains(container))) {
+        cachedThreadListRoot = container;
+        attachThreadListObserver(container);
+        return true;
+      }
+    }
+
+    const navRoot = findWideMessengerNavRoot();
+    if (
+      navRoot &&
+      navRoot !== mainEl &&
+      (!mainEl || !mainEl.contains(navRoot)) &&
+      navRoot.querySelector(THREAD_LINK_SELECTOR)
+    ) {
+      cachedThreadListRoot = navRoot;
+      attachThreadListObserver(navRoot);
+      return true;
+    }
+    return false;
   }
 
   let cachedChatsRailEl = null;
@@ -1674,6 +2057,18 @@
     return null;
   }
 
+  function isMessengerUnreadBlueColor(rawColor) {
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(
+      rawColor || ''
+    );
+    if (!m) return false;
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    const a = m[4] === undefined ? 1 : Number(m[4]);
+    return a >= 0.85 && r <= 110 && g >= 60 && g <= 190 && b >= 200 && b - g >= 20;
+  }
+
   function hasUnreadBlueDot(rowEl, rowRect) {
     const dots = rowEl.querySelectorAll('span, div');
     const minIndex = Math.max(0, dots.length - 180);
@@ -1700,19 +2095,72 @@
       const br = parseFloat(cs.borderRadius) || 0;
       if (br < rect.width / 2 - 1) continue;
 
-      const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(
-        cs.backgroundColor || ''
-      );
-      if (!m) continue;
-      const r = Number(m[1]);
-      const g = Number(m[2]);
-      const b = Number(m[3]);
-      const a = m[4] === undefined ? 1 : Number(m[4]);
-      if (a >= 0.85 && r <= 110 && g >= 60 && g <= 190 && b >= 200 && b - g >= 20) {
+      if (isMessengerUnreadBlueColor(cs.backgroundColor)) {
         return true;
       }
     }
+
+    // SVG blue-dot fallback: strictly match a pure circular <circle> at the far right edge
+    // (>= 78% row width), excluding Verified badges (<path>/aria-label/title) and buttons.
+    const svgRightEdgeThreshold = rowRect ? rowRect.left + rowRect.width * 0.78 : 0;
+    const svgCircles = rowEl.querySelectorAll('circle');
+    const svgMinIndex = Math.max(0, svgCircles.length - 40);
+    for (let i = svgCircles.length - 1; i >= svgMinIndex; i -= 1) {
+      const circle = svgCircles[i];
+      if (!circle || circle.closest('button, [role="button"]')) continue;
+      const svgOwner = circle.closest('svg');
+      if (!svgOwner) continue;
+      if (svgOwner.querySelector('img, image, path, polygon, polyline')) continue;
+
+      const svgAria = (
+        svgOwner.getAttribute('aria-label') ||
+        circle.getAttribute('aria-label') ||
+        ''
+      ).trim();
+      const svgTitleEl = svgOwner.querySelector('title');
+      const svgTitleTxt = svgTitleEl ? (svgTitleEl.textContent || '').trim() : '';
+      const svgDescriptor = `${svgAria} ${svgTitleTxt}`.trim();
+      if (
+        svgDescriptor &&
+        (/xác\s*minh|verified|tắt\s*thông\s*báo|muted/i.test(svgDescriptor) ||
+          !labelIndicatesUnread(svgDescriptor))
+      ) {
+        continue;
+      }
+
+      const rect = circle.getBoundingClientRect();
+      if (
+        rect.width < 6 ||
+        rect.width > 16 ||
+        rect.height < 6 ||
+        rect.height > 16 ||
+        Math.abs(rect.width - rect.height) > 3
+      ) {
+        continue;
+      }
+      if (rowRect && rect.left < svgRightEdgeThreshold) continue;
+
+      const cs = window.getComputedStyle(circle);
+      const svgCs = window.getComputedStyle(svgOwner);
+      if (
+        isMessengerUnreadBlueColor(cs.fill) ||
+        isMessengerUnreadBlueColor(cs.color) ||
+        isMessengerUnreadBlueColor(svgCs.fill) ||
+        isMessengerUnreadBlueColor(svgCs.color)
+      ) {
+        return true;
+      }
+    }
+
     return false;
+  }
+
+  function parseCssFontWeight(rawWeight) {
+    if (!rawWeight) return 400;
+    const str = String(rawWeight).trim().toLowerCase();
+    if (str === 'bold' || str === 'bolder') return 700;
+    const n = parseInt(str, 10);
+    return Number.isFinite(n) ? n : 400;
   }
 
   function labelIndicatesUnread(rawLabel) {
@@ -1732,7 +2180,68 @@
     );
   }
 
-  function isRowUnread(rowEl, rowRect) {
+  const MSG_DRAFT_PREFIX_RE = /^(?:bản\s+nháp|draft)\b/i;
+
+  function hasUnreadBoldTypography(rowEl, rowRect, linkEl) {
+    const scope = linkEl || rowEl;
+    if (!scope || !rowRect || rowRect.height <= 0) return false;
+
+    const parts = [];
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    let scanned = 0;
+    while (node && scanned < 60) {
+      scanned += 1;
+      const raw = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (
+        raw &&
+        raw !== '·' &&
+        raw !== '•' &&
+        raw !== '–' &&
+        raw !== '-' &&
+        !MSG_NOISE_TEXT_RE.test(raw) &&
+        !MSG_TIME_TOKEN_RE.test(raw)
+      ) {
+        const parent = node.parentElement;
+        if (parent && !parent.closest('button, [role="button"], svg')) {
+          const pr = parent.getBoundingClientRect();
+          if (pr.width > 0 && pr.height > 0 && pr.left >= rowRect.left + 36) {
+            parts.push({ el: parent, text: raw, top: pr.top, left: pr.left });
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+
+    if (parts.length === 0) return false;
+    parts.sort((a, b) => (Math.abs(a.top - b.top) > 6 ? a.top - b.top : a.left - b.left));
+
+    const titlePart = parts[0];
+    if (parseCssFontWeight(window.getComputedStyle(titlePart.el).fontWeight) < 600) {
+      return false;
+    }
+
+    const lowerHalfMinTop = rowRect.top + rowRect.height * 0.42;
+    const snippetParts = parts.filter(
+      (p) =>
+        p.top >= lowerHalfMinTop &&
+        p.top > titlePart.top + 10 &&
+        !MSG_DRAFT_PREFIX_RE.test(p.text) &&
+        !MSG_TIME_TOKEN_RE.test(p.text)
+    );
+    if (snippetParts.length === 0) {
+      return false;
+    }
+
+    for (let i = 0; i < snippetParts.length; i += 1) {
+      if (parseCssFontWeight(window.getComputedStyle(snippetParts[i].el).fontWeight) >= 600) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isRowUnread(rowEl, rowRect, linkEl, opts) {
     if (!rowEl) return false;
     if (labelIndicatesUnread(rowEl.getAttribute('aria-label'))) {
       return true;
@@ -1744,7 +2253,20 @@
         return true;
       }
     }
-    return hasUnreadBlueDot(rowEl, rowRect);
+    if (hasUnreadBlueDot(rowEl, rowRect)) {
+      return true;
+    }
+    if (opts && opts.isActive) {
+      return false;
+    }
+    const searching =
+      opts && typeof opts.isSearching === 'boolean'
+        ? opts.isSearching
+        : hasActiveMessengerSidebarSearch();
+    if (searching) {
+      return false;
+    }
+    return hasUnreadBoldTypography(rowEl, rowRect, linkEl);
   }
 
   const THREAD_LINK_SELECTOR =
@@ -1806,6 +2328,9 @@
   function countUnreadMessengerThreads() {
     if (!isChatPath(window.location.pathname)) return 0;
 
+    // Ensure threadListObserver is always attached even when nav-rail badge returns early.
+    ensureMessengerThreadListObserver();
+
     // Priority 1: Authoritative numeric badge on Messenger's left Chats nav rail (includes off-screen threads)
     const navBadge = readNavRailChatsBadge();
     if (navBadge !== null) {
@@ -1836,6 +2361,11 @@
       return null;
     }
     const isSplit = mainLeft >= 180;
+    const isSearching = hasActiveMessengerSidebarSearch(mainEl, mainLeft);
+    if (isSearching) {
+      return null;
+    }
+    const activePathname = normalizeThreadPath(window.location.pathname);
     threadListUnreadDirty = false;
     lastPriority2UnreadScanTs = nowTs;
 
@@ -1848,7 +2378,9 @@
       if (seenThreads.size >= 40) break;
       let threadKey = '';
       try {
-        threadKey = new URL(link.getAttribute('href') || '', window.location.href).pathname;
+        threadKey = normalizeThreadPath(
+          new URL(link.getAttribute('href') || '', window.location.href).pathname
+        );
       } catch {
         continue;
       }
@@ -1861,7 +2393,7 @@
 
       if (!cachedThreadListRoot) {
         const container = link.closest('[role="navigation"]') || link.closest('[role="grid"]');
-        if (container && container !== mainEl) {
+        if (container && container !== mainEl && (!mainEl || !mainEl.contains(container))) {
           cachedThreadListRoot = container;
           attachThreadListObserver(container);
         }
@@ -1869,7 +2401,9 @@
 
       const rowEl = link.closest('[role="row"]') || link;
       const rowRect = rowEl.getBoundingClientRect();
-      if (isRowUnread(rowEl, rowRect)) {
+      const isActive =
+        activePathname === threadKey || link.getAttribute('aria-current') === 'page';
+      if (isRowUnread(rowEl, rowRect, link, { isActive, isSearching })) {
         unreadCount += 1;
       }
     }
@@ -1884,10 +2418,14 @@
     ) {
       scheduleSync(false, 50);
     }
+    const prevCount = lastSentUnreadCount;
     const count = countUnreadMessengerThreads();
-    if (count === null || count === lastSentUnreadCount) return;
+    if (count === null || count === prevCount) return;
     lastSentUnreadCount = count;
     sendIpc({ action: 'unread_count', count });
+    if (prevCount >= 0 && count > prevCount) {
+      scheduleMessengerDomNotifyCheck(400);
+    }
   }
 
   function scheduleUnreadSync(delayMs) {
@@ -1985,6 +2523,7 @@
         scheduleInfoPanelSync(320);
       }
       threadListUnreadDirty = true;
+      ensureMessengerThreadListObserver();
       scheduleUnreadSync(700);
       if (unifiedModeActive) {
         scheduleUnifiedScrape(320);
@@ -1994,12 +2533,16 @@
       cachedInfoPanelEl = null;
       cachedFlattenedCardEl = null;
       cachedThreadListRoot = null;
+      messengerDomNotifyBaseline = null;
       threadListUnreadDirty = true;
       rearmBodyObserver();
       scheduleSync(true);
       scheduleCardFlatten(220, [550, 1000], true);
       scheduleInfoPanelSync(240, [550, 1000]);
       scheduleUnreadSync(700);
+      if (isChatPath(nextPathname)) {
+        scheduleMessengerDomNotifyCheck(1200);
+      }
       if (unifiedModeActive) {
         scheduleUnifiedScrape(450);
         checkMessengerOverlayYield();
@@ -2137,12 +2680,6 @@
     return null;
   }
 
-  function normalizeThreadPath(rawPath) {
-    const p = String(rawPath || '').trim();
-    if (!p || p === '/') return p;
-    return p.replace(/\/+$/, '');
-  }
-
   function extractMessengerRowInfo(rowEl, linkEl, threadPath) {
     const rowRect = rowEl.getBoundingClientRect();
     const textParts = [];
@@ -2220,15 +2757,18 @@
         }
       }
     }
-    const unread = isRowUnread(rowEl, rowRect);
+    const active =
+      normalizeThreadPath(window.location.pathname) === threadPath ||
+      linkEl.getAttribute('aria-current') === 'page';
+    const unread = isRowUnread(rowEl, rowRect, linkEl, {
+      isActive: active,
+      isSearching: false,
+    });
     const muted = Boolean(
       rowEl.querySelector(
         '[aria-label*="tắt thông báo" i], [aria-label*="muted" i], [aria-label*="tắt tiếng" i]'
       )
     );
-    const active =
-      normalizeThreadPath(window.location.pathname) === threadPath ||
-      linkEl.getAttribute('aria-current') === 'page';
 
     return {
       id: threadPath,
@@ -2246,6 +2786,16 @@
   }
 
   function hasActiveMessengerSidebarSearch(mainEl, mainLeft) {
+    const resolvedMainEl =
+      mainEl ||
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const resolvedMainLeft =
+      typeof mainLeft === 'number'
+        ? mainLeft
+        : resolvedMainEl
+          ? resolvedMainEl.getBoundingClientRect().left
+          : 420;
     const searchInputs = document.querySelectorAll(
       'input[type="search"], input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
     );
@@ -2253,13 +2803,152 @@
       const input = searchInputs[i];
       if (!(input instanceof HTMLInputElement)) continue;
       if (!input.value || input.value.trim() === '') continue;
-      if (mainEl && mainEl.contains(input)) continue;
+      if (resolvedMainEl && resolvedMainEl.contains(input)) continue;
       const r = input.getBoundingClientRect();
-      if (r.width > 0 && r.left < mainLeft) {
+      if (r.width > 0 && r.left < resolvedMainLeft) {
         return true;
       }
     }
     return false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 2 Event-Driven DOM Fallback Notifications (0-idle-CPU)
+  // ---------------------------------------------------------------------------
+  let messengerDomNotifyBaseline = null;
+  let messengerDomNotifyTimer = null;
+
+  const MSG_OUTGOING_SNIPPET_RE =
+    /^(?:(?:bạn|you)\s*:|bạn\s+đã\s+(?:gửi|trả\s+lời|bày\s+tỏ|gọi|thả|thu\s+hồi)|you\s+(?:sent|replied|reacted|called|unsent)|đã\s+gửi\s+|sent\s+\d)/i;
+  const MSG_STALE_TIME_RE =
+    /^(?:hôm\s+qua|yesterday|t[2-7]|cn|thứ\s+[2-7]|chủ\s+nhật|mon|tue|wed|thu|fri|sat|sun|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}\s+thg\s+\d{1,2}|\d+\s*(?:giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|h|g|hr|hrs|d|w|wk|mo|y|yr))(?:\s+(?:trước|truoc|ago))?$/i;
+
+  function isMessengerOutgoingSnippet(snippet) {
+    return MSG_OUTGOING_SNIPPET_RE.test(String(snippet || '').trim());
+  }
+
+  function isMessengerStaleTimeLabel(timeLabel) {
+    const cleaned = String(timeLabel || '')
+      .trim()
+      .replace(/^[·•\s]+/, '')
+      .trim();
+    if (!cleaned) return false;
+    return MSG_STALE_TIME_RE.test(cleaned);
+  }
+
+  function trimDomNotifyBaseline(map) {
+    while (map.size > 80) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
+  function checkMessengerDomNotifications() {
+    if (!isChatPath(window.location.pathname)) {
+      messengerDomNotifyBaseline = null;
+      return;
+    }
+
+    const mainEl =
+      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
+      document.querySelector('div[role="main"]');
+    const mainLeft = mainEl ? mainEl.getBoundingClientRect().left : 420;
+    if (mainEl && mainLeft < 220) {
+      return;
+    }
+    if (hasActiveMessengerSidebarSearch(mainEl, mainLeft)) {
+      return;
+    }
+
+    const isSplit = mainLeft >= 180;
+    const links = queryMessengerThreadLinks();
+    const seen = new Set();
+    const ordered = [];
+    for (let i = 0; i < links.length && ordered.length < 25; i += 1) {
+      const link = links[i];
+      let threadPath = '';
+      try {
+        threadPath = normalizeThreadPath(
+          new URL(link.getAttribute('href') || '', window.location.href).pathname
+        );
+      } catch {
+        continue;
+      }
+      if (!threadPath || seen.has(threadPath)) continue;
+      const rect = link.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      if (isSplit && rect.left >= mainLeft) continue;
+      seen.add(threadPath);
+      const rowEl = link.closest('[role="row"]') || link;
+      const rowRect = rowEl.getBoundingClientRect();
+      ordered.push({ rowEl, link, threadPath, top: rowRect.top });
+    }
+
+    if (ordered.length === 0) return;
+    ordered.sort((a, b) => a.top - b.top);
+
+    // First snapshot establishes baseline only — never emit notifications on initial hydration.
+    if (messengerDomNotifyBaseline === null) {
+      messengerDomNotifyBaseline = new Map();
+      for (let i = 0; i < ordered.length; i += 1) {
+        const entry = ordered[i];
+        const info = extractMessengerRowInfo(entry.rowEl, entry.link, entry.threadPath);
+        if (!info) continue;
+        messengerDomNotifyBaseline.set(info.id, {
+          title: info.title,
+          snippet: info.snippet,
+          timeLabel: info.time_label,
+          unread: info.unread,
+        });
+      }
+      trimDomNotifyBaseline(messengerDomNotifyBaseline);
+      return;
+    }
+
+    // Event-driven top-3 inspection only (bounded O(1) work).
+    const activeMeta = getActiveMessengerThreadMeta();
+    const topLimit = Math.min(ordered.length, 3);
+    for (let i = 0; i < topLimit; i += 1) {
+      const entry = ordered[i];
+      const info = extractMessengerRowInfo(entry.rowEl, entry.link, entry.threadPath);
+      if (!info) continue;
+      const prev = messengerDomNotifyBaseline.get(info.id);
+
+      if (!info.muted && info.unread && !isMessengerOutgoingSnippet(info.snippet)) {
+        const isFreshChange = prev
+          ? !prev.unread || (Boolean(info.snippet) && info.snippet !== prev.snippet)
+          : !isMessengerStaleTimeLabel(info.time_label);
+        if (isFreshChange) {
+          sendIpc({
+            action: 'notify',
+            source: 'dom',
+            title: info.title,
+            body: info.snippet || 'Tin nhắn mới',
+            thread_id: info.id,
+            active_thread_id: activeMeta.id || undefined,
+            active_thread_title: activeMeta.title || undefined,
+          });
+        }
+      }
+
+      messengerDomNotifyBaseline.set(info.id, {
+        title: info.title,
+        snippet: info.snippet,
+        timeLabel: info.time_label,
+        unread: info.unread,
+      });
+    }
+    trimDomNotifyBaseline(messengerDomNotifyBaseline);
+  }
+
+  function scheduleMessengerDomNotifyCheck(delayMs) {
+    if (messengerDomNotifyTimer) return;
+    const wait = typeof delayMs === 'number' ? delayMs : 400;
+    messengerDomNotifyTimer = setTimeout(() => {
+      messengerDomNotifyTimer = null;
+      checkMessengerDomNotifications();
+    }, wait);
   }
 
   function isVerticalScroller(el) {
@@ -2884,34 +3573,49 @@
     }
   };
 
-  window.__chathubOpenThread = (threadId) => {
-    if (typeof threadId !== 'string' || !threadId) return false;
-    const normalized = normalizeThreadPath(threadId);
-    if (!/^\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)/i.test(normalized)) {
-      return false;
+  window.__chathubOpenThread = (threadId, fallbackTitle) => {
+    const rawId = typeof threadId === 'string' ? threadId.trim() : '';
+    const normalized = rawId ? normalizeThreadPath(rawId) : '';
+    const hasValidPath = Boolean(normalized && THREAD_PATH_RE.test(normalized));
+    const targetTitleKey = normalizeMessengerTitleKey(fallbackTitle);
+    if (!hasValidPath && !targetTitleKey) return false;
+
+    const links = queryMessengerThreadLinks();
+    if (hasValidPath) {
+      for (let i = 0; i < links.length; i += 1) {
+        const link = links[i];
+        try {
+          const p = normalizeThreadPath(
+            new URL(link.getAttribute('href') || '', window.location.href).pathname
+          );
+          if (p === normalized) {
+            link.click();
+            if (unifiedModeActive) {
+              scheduleUnifiedScrape(350);
+            }
+            return true;
+          }
+        } catch {}
+      }
     }
 
-    const links = (cachedThreadListRoot && cachedThreadListRoot.isConnected
-      ? cachedThreadListRoot
-      : document
-    ).querySelectorAll(THREAD_LINK_SELECTOR);
-    for (let i = 0; i < links.length; i += 1) {
-      const link = links[i];
-      try {
-        const p = normalizeThreadPath(
-          new URL(link.getAttribute('href') || '', window.location.href).pathname
-        );
-        if (p === normalized) {
+    if (targetTitleKey) {
+      const limit = Math.min(links.length, 40);
+      for (let i = 0; i < limit; i += 1) {
+        const link = links[i];
+        const linkTitleKey = normalizeMessengerTitleKey(readQuickLinkTitle(link));
+        if (linkTitleKey && linkTitleKey === targetTitleKey) {
           link.click();
           if (unifiedModeActive) {
             scheduleUnifiedScrape(350);
           }
           return true;
         }
-      } catch {}
+      }
     }
 
-    // Fallback when the thread was scrolled out of React's virtualized list.
+    // Fallback when the thread was scrolled out of React's virtualized list (strict regex guard preserved).
+    if (!hasValidPath) return false;
     try {
       window.location.assign(new URL(normalized, window.location.origin).toString());
       return true;
@@ -2988,7 +3692,9 @@
     }
     scheduleCardFlatten(220, [600, 1300], true);
     scheduleInfoPanelSync(220, [550, 1000]);
+    ensureMessengerThreadListObserver();
     scheduleUnreadSync(500);
+    scheduleMessengerDomNotifyCheck(1200);
     updateOnlineStatusUi();
   });
   window.addEventListener('online', updateOnlineStatusUi);
@@ -3080,7 +3786,9 @@
         syncAll(true);
         scheduleCardFlatten(240, [650, 1400], true);
         scheduleInfoPanelSync(240, [550, 1000]);
+        ensureMessengerThreadListObserver();
         scheduleUnreadSync(500);
+        scheduleMessengerDomNotifyCheck(1200);
         updateOnlineStatusUi();
         attachBodyObserver();
       },
@@ -3090,7 +3798,9 @@
     syncAll(true);
     scheduleCardFlatten(240, [650, 1400], true);
     scheduleInfoPanelSync(240, [550, 1000]);
+    ensureMessengerThreadListObserver();
     scheduleUnreadSync(500);
+    scheduleMessengerDomNotifyCheck(1200);
     updateOnlineStatusUi();
     attachBodyObserver();
   }
