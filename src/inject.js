@@ -86,6 +86,14 @@
   // Layer 1 Native Notification Bridge (Document-Start Web Notification Shim)
   // ---------------------------------------------------------------------------
   const THREAD_PATH_RE = /^\/(?:messages\/(?:e2ee\/)?t\/|(?:e2ee\/)?t\/)/i;
+  const MSG_MUTED_LABEL_RE =
+    /(?:tắt\s*thông\s*báo|đã\s*tắt\s*thông\s*báo|thông\s*báo\s*đã\s*tắt|tắt\s*tiếng|tắt\s*âm|bị\s*tắt\s*thông\s*báo|muted|mute\s+notifications?|notifications?\s+(?:muted|off)|bell[-_\s]?(?:off|slash))/i;
+  const MSG_NON_MUTE_ICON_LABEL_RE =
+    /(?:xác\s*minh|verified|đã\s*gửi|đã\s*nhận|đang\s*gửi|chưa\s*gửi|đã\s*xem|sent|delivered|sending|seen|failed|error|cuộc\s*gọi|call|đang\s*hoạt\s*động|active|online|chưa\s*đọc|unread|menu|tùy\s*chọn|more\s+options|ghim|pinned)/i;
+  const MSG_CALL_NOTIFY_RE =
+    /(?:đang\s*gọi|cuộc\s*gọi|is\s+calling|incoming\s+call|video\s+call|audio\s+call)/i;
+  const MSG_OUTGOING_SNIPPET_RE =
+    /^(?:(?:bạn|you)\s*:|bạn\s+đã\s+(?:gửi|trả\s+lời|bày\s+tỏ|gọi|thả|thu\s+hồi)|you\s+(?:sent|replied|reacted|called|unsent)|đã\s+gửi\s+|sent\s+\d)/i;
 
   function normalizeThreadPath(rawPath) {
     const p = String(rawPath || '').trim();
@@ -264,13 +272,82 @@
     return '';
   }
 
+  function findMessengerSidebarRow(threadId, title) {
+    if (document.readyState === 'loading') return null;
+    const links = queryMessengerThreadLinks();
+    const limit = Math.min(links.length, 30);
+    const normId = threadId ? normalizeThreadPath(threadId) : '';
+    const titleKey = normalizeMessengerTitleKey(title);
+
+    if (normId) {
+      for (let i = 0; i < limit; i += 1) {
+        const link = links[i];
+        try {
+          const p = normalizeThreadPath(
+            new URL(link.getAttribute('href') || '', window.location.href).pathname
+          );
+          if (p === normId) {
+            const rowEl = link.closest('[role="row"]') || link;
+            return { rowEl, link, threadPath: p };
+          }
+        } catch {}
+      }
+    }
+
+    if (titleKey) {
+      let suffixMatch = null;
+      for (let i = 0; i < limit; i += 1) {
+        const link = links[i];
+        const linkTitle = normalizeMessengerTitleKey(readQuickLinkTitle(link));
+        if (!linkTitle) continue;
+        try {
+          const p = normalizeThreadPath(
+            new URL(link.getAttribute('href') || '', window.location.href).pathname
+          );
+          if (!THREAD_PATH_RE.test(p)) continue;
+          if (linkTitle === titleKey) {
+            const rowEl = link.closest('[role="row"]') || link;
+            return { rowEl, link, threadPath: p };
+          }
+          if (
+            !suffixMatch &&
+            linkTitle.length >= 2 &&
+            (titleKey.endsWith(` trong ${linkTitle}`) ||
+              titleKey.endsWith(` in ${linkTitle}`) ||
+              titleKey.endsWith(`: ${linkTitle}`))
+          ) {
+            const rowEl = link.closest('[role="row"]') || link;
+            suffixMatch = { rowEl, link, threadPath: p };
+          }
+        } catch {}
+      }
+      if (suffixMatch) return suffixMatch;
+    }
+
+    return null;
+  }
+
   function dispatchMessengerWebNotification(title, options) {
     const cleanTitle = title === undefined || title === null ? '' : String(title);
     const opts = options && typeof options === 'object' ? options : {};
+    if (opts.silent) return;
+
     const cleanBody = opts.body === undefined || opts.body === null ? '' : String(opts.body);
     const cleanTag = opts.tag === undefined || opts.tag === null ? '' : String(opts.tag);
     const activeMeta = getActiveMessengerThreadMeta();
-    const resolvedThreadId = resolveMessengerThreadIdFromNotification(cleanTitle, opts);
+    let resolvedThreadId = resolveMessengerThreadIdFromNotification(cleanTitle, opts);
+
+    // Suppress notifications for muted chats/groups (except active incoming calls).
+    const sidebarMatch = findMessengerSidebarRow(resolvedThreadId, cleanTitle);
+    if (sidebarMatch) {
+      if (!resolvedThreadId && sidebarMatch.threadPath) {
+        resolvedThreadId = sidebarMatch.threadPath;
+      }
+      const isCall = MSG_CALL_NOTIFY_RE.test(`${cleanTitle} ${cleanBody}`);
+      if (!isCall && isMessengerRowMuted(sidebarMatch.rowEl, null, sidebarMatch.link)) {
+        return;
+      }
+    }
 
     sendIpc({
       action: 'notify',
@@ -2269,6 +2346,189 @@
     return hasUnreadBoldTypography(rowEl, rowRect, linkEl);
   }
 
+  function parseCssRgba(rawColor) {
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(
+      rawColor || ''
+    );
+    if (!m) return null;
+    return {
+      r: Number(m[1]),
+      g: Number(m[2]),
+      b: Number(m[3]),
+      a: m[4] === undefined ? 1 : Number(m[4]),
+    };
+  }
+
+  function isNeutralGrayColor(rawColor) {
+    const c = parseCssRgba(rawColor);
+    if (!c || c.a < 0.35) return false;
+    if (c.r >= 245 && c.g >= 245 && c.b >= 245) return false;
+    const maxCh = Math.max(c.r, c.g, c.b);
+    const minCh = Math.min(c.r, c.g, c.b);
+    return maxCh - minCh <= 38;
+  }
+
+  function isChromaticAccentColor(rawColor) {
+    const c = parseCssRgba(rawColor);
+    if (!c || c.a < 0.35) return false;
+    const isBlue = isMessengerUnreadBlueColor(rawColor);
+    const isGreen = c.g >= 130 && c.g > c.r + 25 && c.g > c.b + 25;
+    const isRed = c.r >= 170 && c.r > c.g + 45 && c.r > c.b + 45;
+    return isBlue || isGreen || isRed;
+  }
+
+  function readQuickRowSnippetIsOutgoing(rowEl, linkEl) {
+    const scope = linkEl || rowEl;
+    if (!scope) return false;
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    let scanned = 0;
+    let skippedTitle = false;
+    while (node && scanned < 36) {
+      scanned += 1;
+      const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (txt && txt !== '·' && txt !== '•' && txt !== '–' && txt !== '-') {
+        const parent = node.parentElement;
+        if (parent && !parent.closest('button, [role="button"], svg')) {
+          if (!skippedTitle) {
+            skippedTitle = true;
+          } else if (isMessengerOutgoingSnippet(txt)) {
+            return true;
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+    return false;
+  }
+
+  // Detects muted Messenger chats/groups via BOTH semantic labels (aria-label/title/<svg><title>)
+  // AND Facebook Comet's unlabeled gray bell-slash trailing accessory icon (<svg><path> or <i>),
+  // while guarding against Sent/Delivered checkmarks on outgoing chats and Verified badges.
+  function isMessengerRowMuted(rowEl, rowRect, linkEl, opts) {
+    if (!rowEl) return false;
+
+    const selfAttrs = [
+      rowEl.getAttribute('aria-label'),
+      rowEl.getAttribute('title'),
+      linkEl ? linkEl.getAttribute('aria-label') : '',
+      linkEl ? linkEl.getAttribute('title') : '',
+    ];
+    for (let i = 0; i < selfAttrs.length; i += 1) {
+      if (selfAttrs[i] && MSG_MUTED_LABEL_RE.test(selfAttrs[i])) {
+        return true;
+      }
+    }
+
+    const semanticNodes = rowEl.querySelectorAll('[aria-label], [title], svg title, [data-testid]');
+    const semLimit = Math.min(semanticNodes.length, 60);
+    for (let i = 0; i < semLimit; i += 1) {
+      const node = semanticNodes[i];
+      if (!node || node.closest('button, [role="button"]')) continue;
+      const tag = node.tagName ? node.tagName.toLowerCase() : '';
+      const descriptor =
+        tag === 'title'
+          ? (node.textContent || '').trim()
+          : `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''} ${node.getAttribute('data-testid') || ''}`.trim();
+      if (descriptor && MSG_MUTED_LABEL_RE.test(descriptor)) {
+        return true;
+      }
+    }
+
+    // Geometric/visual fallback for Comet's aria-hidden gray bell-slash icon at the right edge.
+    const rect = rowRect || rowEl.getBoundingClientRect();
+    if (!rect || rect.width < 120 || rect.height < 32) {
+      return false;
+    }
+
+    const rightZone = rect.left + rect.width * 0.68;
+    const rowCenterY = rect.top + rect.height * 0.5;
+    const maxCenterDelta = Math.max(12, rect.height * 0.3);
+
+    const icons = rowEl.querySelectorAll('svg, i');
+    const startIdx = Math.max(0, icons.length - 32);
+    let grayTrailingIcons = 0;
+
+    for (let i = icons.length - 1; i >= startIdx; i -= 1) {
+      const icon = icons[i];
+      if (!icon || icon.closest('button, [role="button"]')) continue;
+      const tag = icon.tagName ? icon.tagName.toLowerCase() : '';
+      if (tag === 'svg') {
+        if (icon.querySelector('img, image')) continue;
+        // Pure circular unread dots only have <circle>; bell-slash always has <path>/<line>/<polyline>.
+        if (!icon.querySelector('path, line, polyline')) continue;
+      } else if (tag === 'i') {
+        if ((icon.textContent || '').trim() !== '') continue;
+        const ics = window.getComputedStyle(icon);
+        const isCssIcon =
+          icon.getAttribute('data-visualcompletion') === 'css-img' ||
+          Boolean(ics.backgroundImage && ics.backgroundImage !== 'none');
+        if (!isCssIcon) continue;
+        if (isChromaticAccentColor(ics.backgroundColor)) continue;
+      } else {
+        continue;
+      }
+
+      const iconTitleEl = tag === 'svg' ? icon.querySelector('title') : null;
+      const descriptor = `${icon.getAttribute('aria-label') || ''} ${icon.getAttribute('title') || ''} ${iconTitleEl ? iconTitleEl.textContent || '' : ''}`.trim();
+      if (descriptor) {
+        if (MSG_MUTED_LABEL_RE.test(descriptor)) return true;
+        if (MSG_NON_MUTE_ICON_LABEL_RE.test(descriptor)) continue;
+      }
+
+      const ir = icon.getBoundingClientRect();
+      if (
+        ir.width < 11 ||
+        ir.width > 24 ||
+        ir.height < 11 ||
+        ir.height > 24 ||
+        ir.left < rightZone
+      ) {
+        continue;
+      }
+      const iconCenterY = ir.top + ir.height * 0.5;
+      if (Math.abs(iconCenterY - rowCenterY) > maxCenterDelta) {
+        continue;
+      }
+
+      if (tag === 'svg') {
+        const svgCs = window.getComputedStyle(icon);
+        const firstShape = icon.querySelector('path, line, polyline');
+        const shapeCs = firstShape ? window.getComputedStyle(firstShape) : null;
+        const colorCandidates = [
+          shapeCs ? shapeCs.fill : '',
+          shapeCs ? shapeCs.stroke : '',
+          svgCs.fill,
+          svgCs.color,
+        ].filter((v) => v && v !== 'none' && v !== 'transparent' && v !== 'rgba(0, 0, 0, 0)');
+        if (colorCandidates.some((v) => isChromaticAccentColor(v))) {
+          continue;
+        }
+        const parsedColors = colorCandidates.filter((v) => parseCssRgba(v) !== null);
+        if (parsedColors.length > 0 && !parsedColors.some((v) => isNeutralGrayColor(v))) {
+          continue;
+        }
+      }
+
+      grayTrailingIcons += 1;
+    }
+
+    if (grayTrailingIcons === 0) return false;
+
+    let isOutgoing = false;
+    if (opts && typeof opts.isOutgoing === 'boolean') {
+      isOutgoing = opts.isOutgoing;
+    } else if (opts && typeof opts.snippet === 'string') {
+      isOutgoing = isMessengerOutgoingSnippet(opts.snippet);
+    } else {
+      isOutgoing = readQuickRowSnippetIsOutgoing(rowEl, linkEl);
+    }
+
+    // Incoming rows never show a Sent/Delivered checkmark, so 1 gray trailing icon is the muted bell.
+    // Outgoing rows may have a gray Sent/Delivered checkmark, so require >= 2 gray icons without explicit label.
+    return isOutgoing ? grayTrailingIcons >= 2 : grayTrailingIcons >= 1;
+  }
+
   const THREAD_LINK_SELECTOR =
     'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/e2ee/t/"], a[href^="/t/"], a[href*="facebook.com/t/"], a[href*="messenger.com/t/"]';
 
@@ -2403,7 +2663,10 @@
       const rowRect = rowEl.getBoundingClientRect();
       const isActive =
         activePathname === threadKey || link.getAttribute('aria-current') === 'page';
-      if (isRowUnread(rowEl, rowRect, link, { isActive, isSearching })) {
+      if (
+        isRowUnread(rowEl, rowRect, link, { isActive, isSearching }) &&
+        !isMessengerRowMuted(rowEl, rowRect, link)
+      ) {
         unreadCount += 1;
       }
     }
@@ -2764,11 +3027,10 @@
       isActive: active,
       isSearching: false,
     });
-    const muted = Boolean(
-      rowEl.querySelector(
-        '[aria-label*="tắt thông báo" i], [aria-label*="muted" i], [aria-label*="tắt tiếng" i]'
-      )
-    );
+    const muted = isMessengerRowMuted(rowEl, rowRect, linkEl, {
+      snippet,
+      isOutgoing: isMessengerOutgoingSnippet(snippet),
+    });
 
     return {
       id: threadPath,
@@ -2818,8 +3080,6 @@
   let messengerDomNotifyBaseline = null;
   let messengerDomNotifyTimer = null;
 
-  const MSG_OUTGOING_SNIPPET_RE =
-    /^(?:(?:bạn|you)\s*:|bạn\s+đã\s+(?:gửi|trả\s+lời|bày\s+tỏ|gọi|thả|thu\s+hồi)|you\s+(?:sent|replied|reacted|called|unsent)|đã\s+gửi\s+|sent\s+\d)/i;
   const MSG_STALE_TIME_RE =
     /^(?:hôm\s+qua|yesterday|t[2-7]|cn|thứ\s+[2-7]|chủ\s+nhật|mon|tue|wed|thu|fri|sat|sun|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}\s+thg\s+\d{1,2}|\d+\s*(?:giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|h|g|hr|hrs|d|w|wk|mo|y|yr))(?:\s+(?:trước|truoc|ago))?$/i;
 
