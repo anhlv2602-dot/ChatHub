@@ -4,7 +4,7 @@
   const IPC_TOKEN = '__IPC_TOKEN__';
   const SERVICE_ID = 'messenger';
   const MESSENGER_URL = 'https://www.facebook.com/messages/';
-  const ALLOWED_PATH_RE = /^\/(messages|t|e2ee|messenger|messenger_media|messenger_e2ee|groupcall|videocall|call|login(\.php)?|login_alerts|checkpoint|two_step_verification|two_factor|recover|auth|auth_platform|x|oidc|device|interstitial|security|nt|zero|account|common|r\.php|privacy|cookie|consent)(\/|$)/i;
+  const ALLOWED_PATH_RE = /^\/(messages|t|e2ee|messenger|messenger_media|messenger_e2ee|settings|encrypted_backups|secure_storage|groupcall|videocall|call|login(\.php)?|login_alerts|checkpoint|two_step_verification|two_factor|recover|auth|auth_platform|x|oidc|device|interstitial|security|nt|zero|account|common|r\.php|privacy|cookie|consent)(\/|$)/i;
   const CHAT_PATH_RE = /^\/(messages|t|e2ee)(\/|$)/i;
 
   // Capture native IPC + JSON references at document start before page scripts run.
@@ -234,7 +234,16 @@
         --header-height: 0px !important;
       }
 
-      div[role="banner"] {
+      div[role="banner"][data-chathub-fb-top-banner="1"]:not([data-chathub-keep-banner="1"]),
+      div[role="banner"]:has(
+        a[href="/"],
+        a[href^="/watch"],
+        a[href^="/reel"],
+        a[href^="/marketplace"],
+        a[href^="/groups"],
+        a[href^="/gaming"],
+        a[aria-label="Facebook"]
+      ):not([data-chathub-keep-banner="1"]):not([role="main"] div[role="banner"]):not([role="navigation"] div[role="banner"]):not([role="dialog"] div[role="banner"]) {
         display: none !important;
         height: 0 !important;
         min-height: 0 !important;
@@ -404,6 +413,21 @@
     ['rowGap', 'row-gap'],
   ];
 
+  const heightManagedPaneEls = new Set();
+  let lastAppliedKeptBannerOffset = 0;
+  let keptBannerResizeObserver = null;
+  const observedKeptBanners = new Set();
+
+  function queueManagedHeightOps(ops, el, heightExpr, trackPane) {
+    if (!el) return;
+    queueStyleOp(ops, el, 'height', heightExpr);
+    queueStyleOp(ops, el, 'min-height', heightExpr);
+    queueStyleOp(ops, el, 'max-height', heightExpr);
+    if (trackPane) {
+      heightManagedPaneEls.add(el);
+    }
+  }
+
   // Read-only collector: gathers style mutations without dirtying layout inside read loops.
   function collectStripOuterCardBoxOps(el, heightExpr, ops) {
     const cs = window.getComputedStyle(el);
@@ -420,9 +444,7 @@
     queueStyleOp(ops, el, 'border-radius', '0px');
     queueStyleOp(ops, el, 'border', 'none');
     queueStyleOp(ops, el, 'box-shadow', 'none');
-    queueStyleOp(ops, el, 'height', h);
-    queueStyleOp(ops, el, 'min-height', h);
-    queueStyleOp(ops, el, 'max-height', h);
+    queueManagedHeightOps(ops, el, h, true);
   }
 
   let patchedMainEl = null;
@@ -445,6 +467,92 @@
     sendIpc({ action: 'sidebar_width', width: widthToSend, collapsed });
   }
 
+  const E2EE_OR_STATUS_BANNER_RE =
+    /mã\s*pin|bộ\s*nhớ\s*an\s*toàn|khôi\s*phục|mã\s*hóa\s*đầu\s*cuối|secure\s*storage|restore\s+chat|enter\s+pin|kết\s*nối\s*lại|mất\s*kết\s*nối/i;
+
+  const FB_TOP_BANNER_LINK_SELECTOR =
+    'a[href="/"], a[href^="/watch"], a[href^="/reel"], a[href^="/marketplace"], a[href^="/groups"], a[href^="/gaming"], a[aria-label="Facebook"]';
+
+  const KEPT_BANNER_HIDE_PROPS = [
+    'display',
+    'height',
+    'min-height',
+    'max-height',
+    'overflow',
+    'visibility',
+    'pointer-events',
+  ];
+
+  function isFacebookTopBanner(banner) {
+    if (!banner || banner.nodeType !== 1) return false;
+    if (banner.closest('[role="main"], [role="navigation"], [role="dialog"]')) {
+      return false;
+    }
+    const txt = (banner.textContent || '').trim();
+    if (txt && E2EE_OR_STATUS_BANNER_RE.test(txt)) {
+      return false;
+    }
+    if (banner.querySelector(FB_TOP_BANNER_LINK_SELECTOR)) {
+      return true;
+    }
+    if (banner.getAttribute('data-chathub-fb-top-banner') === '1' && txt.length > 0) {
+      return true;
+    }
+    const rect = banner.getBoundingClientRect();
+    if (rect.top <= 4 && rect.height >= 48 && rect.height <= 64 && txt.length > 0) {
+      return true;
+    }
+    return false;
+  }
+
+  function getKeptTopBannerOffset() {
+    let maxOffset = 0;
+    const banners = document.querySelectorAll('div[role="banner"]');
+    for (let i = 0; i < banners.length; i += 1) {
+      const b = banners[i];
+      if (isFacebookTopBanner(b)) continue;
+      if (b.closest('[role="main"], [role="navigation"], [role="dialog"]')) continue;
+      const rect = b.getBoundingClientRect();
+      if (rect.top <= 16 && rect.height > 1 && rect.height <= 160) {
+        const offset = Math.min(160, Math.max(Math.round(rect.height), Math.round(rect.bottom)));
+        if (offset > maxOffset) maxOffset = offset;
+      }
+    }
+    return maxOffset;
+  }
+
+  function syncKeptBannerObserver(keptTopBanners) {
+    if (typeof ResizeObserver !== 'function') return;
+    const nextSet = new Set(keptTopBanners);
+    for (const el of Array.from(observedKeptBanners)) {
+      if (!el.isConnected || !nextSet.has(el)) {
+        if (keptBannerResizeObserver) {
+          try {
+            keptBannerResizeObserver.unobserve(el);
+          } catch {}
+        }
+        observedKeptBanners.delete(el);
+      }
+    }
+    if (nextSet.size === 0) return;
+    if (!keptBannerResizeObserver) {
+      keptBannerResizeObserver = new ResizeObserver(() => {
+        if (
+          isChatPath(window.location.pathname) &&
+          getKeptTopBannerOffset() !== lastAppliedKeptBannerOffset
+        ) {
+          scheduleSync(false, 50);
+        }
+      });
+    }
+    for (const el of nextSet) {
+      if (!observedKeptBanners.has(el)) {
+        keptBannerResizeObserver.observe(el);
+        observedKeptBanners.add(el);
+      }
+    }
+  }
+
   function isLayoutHealthy() {
     if (!isChatPath(window.location.pathname)) return true;
     if (!patchedMainEl || !patchedMainEl.isConnected) return false;
@@ -454,19 +562,34 @@
     const viewportKey = `${vw}x${vh}`;
     if (patchedViewportKey !== viewportKey) return false;
 
-    const banner = document.querySelector('div[role="banner"]');
-    if (banner && banner.getBoundingClientRect().height > 1) return false;
+    const banners = document.querySelectorAll('div[role="banner"]');
+    for (const banner of banners) {
+      if (isFacebookTopBanner(banner)) {
+        if (banner.getBoundingClientRect().height > 1) {
+          return false;
+        }
+      } else if (
+        !banner.closest('[role="main"], [role="navigation"], [role="dialog"]') &&
+        banner.getAttribute('data-chathub-fb-top-banner') === '1'
+      ) {
+        return false;
+      }
+    }
+
+    const topOffset = getKeptTopBannerOffset();
+    if (topOffset !== lastAppliedKeptBannerOffset) return false;
+    const expectedH = Math.max(180, vh - topOffset);
 
     const mainRect = patchedMainEl.getBoundingClientRect();
-    if (mainRect.width <= 0 || mainRect.top > 2) return false;
+    if (mainRect.width <= 0 || mainRect.top > topOffset + 2) return false;
 
-    if (Math.abs(mainRect.height - vh) > 3) return false;
+    if (Math.abs(mainRect.height - expectedH) > 3) return false;
 
     const isSplit = mainRect.left >= 180;
     if (isSplit) {
       if (patchedSidebarEl && patchedSidebarEl.isConnected) {
         const sRect = patchedSidebarEl.getBoundingClientRect();
-        if (Math.abs(sRect.height - vh) > 3) return false;
+        if (Math.abs(sRect.height - expectedH) > 3) return false;
       } else {
         return false;
       }
@@ -481,6 +604,9 @@
       patchedMainEl = null;
       patchedSidebarEl = null;
       cachedFlattenedCardEl = null;
+      heightManagedPaneEls.clear();
+      lastAppliedKeptBannerOffset = 0;
+      syncKeptBannerObserver([]);
       syncStructuralObservers();
       return;
     }
@@ -489,14 +615,32 @@
       return;
     }
 
-    // Write phase 0: collapse banner & reset root header variable.
+    // Write phase 0: collapse Facebook top navbar & explicitly preserve non-FB banners.
     setImportantIfChanged(document.documentElement, '--header-height', '0px');
     if (document.body) {
       setImportantIfChanged(document.body, '--header-height', '0px');
     }
 
     const banners = document.querySelectorAll('div[role="banner"]');
+    const keptTopBanners = [];
     for (const banner of banners) {
+      if (!isFacebookTopBanner(banner)) {
+        banner.removeAttribute('data-chathub-fb-top-banner');
+        if (banner.getAttribute('data-chathub-keep-banner') !== '1') {
+          banner.setAttribute('data-chathub-keep-banner', '1');
+        }
+        for (let i = 0; i < KEPT_BANNER_HIDE_PROPS.length; i += 1) {
+          banner.style.removeProperty(KEPT_BANNER_HIDE_PROPS[i]);
+        }
+        if (!banner.closest('[role="main"], [role="navigation"], [role="dialog"]')) {
+          keptTopBanners.push(banner);
+        }
+        continue;
+      }
+      banner.removeAttribute('data-chathub-keep-banner');
+      if (banner.getAttribute('data-chathub-fb-top-banner') !== '1') {
+        banner.setAttribute('data-chathub-fb-top-banner', '1');
+      }
       setImportantIfChanged(banner, 'display', 'none');
       setImportantIfChanged(banner, 'height', '0px');
       setImportantIfChanged(banner, 'min-height', '0px');
@@ -505,8 +649,21 @@
       setImportantIfChanged(banner, 'visibility', 'hidden');
       setImportantIfChanged(banner, 'pointer-events', 'none');
     }
+    syncKeptBannerObserver(keptTopBanners);
 
     if (!document.body) return;
+
+    for (const managedEl of Array.from(heightManagedPaneEls)) {
+      if (!managedEl || !managedEl.isConnected) {
+        heightManagedPaneEls.delete(managedEl);
+      }
+    }
+
+    const prevKeptBannerOffset = lastAppliedKeptBannerOffset;
+    const keptBannerOffset = getKeptTopBannerOffset();
+    const paneHeightExpr =
+      keptBannerOffset > 0 ? `calc(100vh - ${keptBannerOffset}px)` : '100vh';
+    const bannerOffsetChanged = keptBannerOffset !== prevKeptBannerOffset;
 
     const seen = new Set();
     const skeleton = [];
@@ -542,6 +699,7 @@
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const expectedPaneH = Math.max(180, vh - keptBannerOffset);
 
     // FastDOM Read Phase 1A: read computed styles & rects for all skeleton nodes with ZERO writes.
     const topOps = [];
@@ -570,7 +728,12 @@
         const marginTop = parseFloat(cs.marginTop) || 0;
         const topVal = parseFloat(cs.top) || 0;
 
-        if (rect.top >= 50 && rect.top <= 62 && topVal >= 50 && topVal <= 62) {
+        if (
+          rect.top >= keptBannerOffset + 50 &&
+          rect.top <= keptBannerOffset + 62 &&
+          topVal >= 50 &&
+          topVal <= 62
+        ) {
           queueStyleOp(topOps, el, 'top', '0px');
           anyTopOffsetChanged = true;
         }
@@ -602,20 +765,25 @@
       const minHPx = parseFloat(cs.minHeight);
       const maxHPx = parseFloat(cs.maxHeight);
 
-      if (T <= 2) {
-        const shortByBanner = rect.height >= vh - 120 && bottomGap >= 48 && bottomGap <= 64;
-        const hClamped = near(hPx, vh - 56, 6);
-        const minClamped = near(minHPx, vh - 56, 6);
-        const maxClamped = near(maxHPx, vh - 56, 6);
+      if (T <= keptBannerOffset + 2) {
+        const isRootAboveKeptBanner = keptBannerOffset > 0 && T <= 2;
+        const baseTargetH = isRootAboveKeptBanner ? vh : expectedPaneH;
+        const targetExpr = isRootAboveKeptBanner ? '100vh' : paneHeightExpr;
+        const trackAsPane =
+          !isRootAboveKeptBanner &&
+          (T > 2 || (mainEl && (el === mainEl || mainEl.contains(el))));
+        const shortByBanner =
+          rect.height >= baseTargetH - 120 && bottomGap >= 48 && bottomGap <= 64;
+        const hClamped = near(hPx, baseTargetH - 56, 6);
+        const minClamped = near(minHPx, baseTargetH - 56, 6);
+        const maxClamped = near(maxHPx, baseTargetH - 56, 6);
 
         if (shortByBanner || hClamped || minClamped) {
-          queueStyleOp(heightOps, el, 'height', '100vh');
-          queueStyleOp(heightOps, el, 'min-height', '100vh');
-          queueStyleOp(heightOps, el, 'max-height', '100vh');
+          queueManagedHeightOps(heightOps, el, targetExpr, trackAsPane);
         } else if (maxClamped) {
-          queueStyleOp(heightOps, el, 'max-height', '100vh');
+          queueStyleOp(heightOps, el, 'max-height', targetExpr);
         }
-      } else if (T > 2 && T <= 32) {
+      } else if (keptBannerOffset === 0 && T > 2 && T <= 32) {
         const expectedGap = T + 56;
         const expectedH = vh - 56 - T * 2;
         const targetExpr = `calc(100vh - ${T * 2}px)`;
@@ -649,7 +817,6 @@
       let rightPaneRoot = mainEl;
       let rightPaneLeft = initialMainRect.left;
       let splitContainer = mainEl.parentElement;
-      const paneHeightExpr = '100vh';
 
       while (
         splitContainer &&
@@ -723,7 +890,12 @@
           continue;
         }
 
-        if (dRect.width >= minWrapperWidth && dRect.top <= 28 && dRect.bottom >= vh - 88) {
+        if (
+          heightManagedPaneEls.has(desc) ||
+          (dRect.width >= minWrapperWidth &&
+            dRect.top <= keptBannerOffset + 28 &&
+            dRect.bottom >= vh - Math.max(88, Math.max(keptBannerOffset, prevKeptBannerOffset) + 32))
+        ) {
           collectStripOuterCardBoxOps(desc, paneHeightExpr, paneOps);
         }
 
@@ -754,20 +926,28 @@
         const navEls = document.querySelectorAll('div[role="navigation"]');
         for (const navEl of navEls) {
           const nRect = navEl.getBoundingClientRect();
-          if (nRect.width > 0 && nRect.right <= rightPaneLeft + 8 && nRect.height >= vh - 80) {
+          if (
+            nRect.width > 0 &&
+            nRect.right <= rightPaneLeft + 8 &&
+            nRect.height >= expectedPaneH - 80
+          ) {
             leftTargets.add(navEl);
           }
         }
 
+        let patchedSidebarWidth = 0;
+        let fallbackSidebarEl = null;
         for (const leftEl of leftTargets) {
-          if (!patchedSidebarEl) {
+          const leftWidth = leftEl.getBoundingClientRect().width;
+          if (leftWidth >= 180 && leftWidth > patchedSidebarWidth) {
             patchedSidebarEl = leftEl;
+            patchedSidebarWidth = leftWidth;
+          } else if (!fallbackSidebarEl) {
+            fallbackSidebarEl = leftEl;
           }
           queueStyleOp(paneOps, leftEl, 'margin', '0px');
           queueStyleOp(paneOps, leftEl, 'border-radius', '0px');
-          queueStyleOp(paneOps, leftEl, 'height', '100vh');
-          queueStyleOp(paneOps, leftEl, 'min-height', '100vh');
-          queueStyleOp(paneOps, leftEl, 'max-height', '100vh');
+          queueManagedHeightOps(paneOps, leftEl, paneHeightExpr, true);
 
           const lSeen = new Set([leftEl]);
           const lList = [];
@@ -775,21 +955,43 @@
           for (const inner of lList) {
             if (inner === leftEl) continue;
             const iRect = inner.getBoundingClientRect();
-            if (iRect.width > 0 && iRect.right <= rightPaneLeft + 8 && iRect.height >= vh - 140) {
+            const isTrackedInner = heightManagedPaneEls.has(inner);
+            if (
+              isTrackedInner ||
+              (iRect.width > 0 &&
+                iRect.right <= rightPaneLeft + 8 &&
+                iRect.height >= expectedPaneH - Math.max(140, prevKeptBannerOffset + 40))
+            ) {
               queueStyleOp(paneOps, inner, 'margin', '0px');
               queueStyleOp(paneOps, inner, 'border-radius', '0px');
-              if (iRect.height < vh - 2 || iRect.height > vh + 2) {
-                queueStyleOp(paneOps, inner, 'height', '100vh');
-                queueStyleOp(paneOps, inner, 'min-height', '100vh');
-                queueStyleOp(paneOps, inner, 'max-height', '100vh');
+              if (
+                isTrackedInner ||
+                iRect.height < expectedPaneH - 2 ||
+                iRect.height > expectedPaneH + 2
+              ) {
+                queueManagedHeightOps(paneOps, inner, paneHeightExpr, true);
               }
             }
+          }
+        }
+        if (!patchedSidebarEl) {
+          patchedSidebarEl = fallbackSidebarEl;
+        }
+      }
+
+      // When keptBannerOffset transitions (0 -> N or N -> 0 for any N in 2..=160px),
+      // update every connected managed pane/card element atomically in the same FastDOM batch.
+      if (bannerOffsetChanged) {
+        for (const managedEl of heightManagedPaneEls) {
+          if (managedEl && managedEl.isConnected) {
+            queueManagedHeightOps(paneOps, managedEl, paneHeightExpr, true);
           }
         }
       }
 
       // Write Phase 2: apply all split/main/sidebar style fixes in a single un-interleaved batch.
       flushStyleOps(paneOps);
+      lastAppliedKeptBannerOffset = keptBannerOffset;
 
       if (rightPaneLeft >= 180) {
         mainEl.classList.add('chathub-pane-divider');
@@ -870,7 +1072,10 @@
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const viewportKey = `${vw}x${vh}`;
+    const topOffset = getKeptTopBannerOffset();
+    const expectedH = Math.max(180, vh - topOffset);
+    const paneHeightExpr = topOffset > 0 ? `calc(100vh - ${topOffset}px)` : '100vh';
+    const viewportKey = `${vw}x${vh}@${topOffset}`;
 
     // O(1) steady-state fast path: skip BFS when the active chat card is already flattened.
     if (
@@ -882,7 +1087,7 @@
         cachedFlattenedCardEl.style.getPropertyValue('box-shadow') === 'none')
     ) {
       const cr = cachedFlattenedCardEl.getBoundingClientRect();
-      if (cr.top <= 2 && cr.bottom >= vh - 2 && cr.width >= 220) {
+      if (cr.top <= topOffset + 2 && cr.bottom >= vh - 2 && cr.width >= 220) {
         reportMessengerSidebarWidth(mainEl);
         return true;
       }
@@ -891,7 +1096,7 @@
     const minCardWidth = 220;
 
     // FastDOM Read Phase: inspect only full-height outer pane wrappers above the message grid.
-    // Strict invariant: `rect.top <= 28 && rect.bottom >= vh - 36` guarantees we ONLY touch
+    // Strict invariant: `rect.top <= topOffset + 28 && rect.bottom >= vh - 36` guarantees we ONLY touch
     // outer floating cards & their backdrop wrappers, NEVER the inner message scroller (top >= 52,
     // bottom <= vh - 52) or header/composer bars.
     const ops = [];
@@ -917,7 +1122,14 @@
 
       const rect = el.getBoundingClientRect();
       const isZeroBox = rect.width === 0 && rect.height === 0;
-      if (!isZeroBox && (rect.width < minCardWidth || rect.top > 28 || rect.bottom < vh - 36)) {
+      const isTrackedCard = heightManagedPaneEls.has(el);
+      const minBottom =
+        vh - Math.max(36, Math.max(topOffset, lastAppliedKeptBannerOffset) + 32);
+      if (
+        !isZeroBox &&
+        !isTrackedCard &&
+        (rect.width < minCardWidth || rect.top > topOffset + 28 || rect.bottom < minBottom)
+      ) {
         continue;
       }
 
@@ -926,11 +1138,11 @@
         const rounded = hasNonZeroBorderRadius(cs);
         const shadowed = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
         const hasOuterGap =
-          rect.top >= 4 ||
+          rect.top >= topOffset + 4 ||
           rect.bottom <= vh - 4 ||
           (rect.right >= vw - 36 && rect.right <= vw - 4);
 
-        if (rounded || shadowed || hasOuterGap) {
+        if (rounded || shadowed || hasOuterGap || isTrackedCard) {
           if (rounded || shadowed) {
             foundFloatingCard = true;
             if (!primaryCardEl && rect.width >= mainEl.offsetWidth * 0.5) {
@@ -957,10 +1169,14 @@
           if (shadowed) {
             queueStyleOp(ops, el, 'box-shadow', 'none');
           }
-          if (rect.height < vh - 2 || rect.top >= 4 || rect.bottom <= vh - 4) {
-            queueStyleOp(ops, el, 'height', '100vh');
-            queueStyleOp(ops, el, 'min-height', '100vh');
-            queueStyleOp(ops, el, 'max-height', '100vh');
+          if (
+            isTrackedCard ||
+            rect.height < expectedH - 2 ||
+            rect.height > expectedH + 2 ||
+            rect.top >= topOffset + 4 ||
+            rect.bottom <= vh - 4
+          ) {
+            queueManagedHeightOps(ops, el, paneHeightExpr, true);
           }
 
           // Strip gray backdrop padding/gap on outer wrapper ancestors up to mainEl.parentElement.
@@ -1382,7 +1598,13 @@
         scheduleUnifiedScrape(220);
       }
     });
-    threadListObserver.observe(rootEl, { childList: true, subtree: true, characterData: true });
+    threadListObserver.observe(rootEl, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-current'],
+    });
   }
 
   let cachedChatsRailEl = null;
@@ -1526,7 +1748,60 @@
   }
 
   const THREAD_LINK_SELECTOR =
-    'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href^="/e2ee/t/"], a[href^="/t/"]';
+    'a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"], a[href*="/e2ee/t/"], a[href^="/t/"], a[href*="facebook.com/t/"], a[href*="messenger.com/t/"]';
+
+  function findWideMessengerNavRoot() {
+    if (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl.offsetWidth >= 180) {
+      return patchedSidebarEl;
+    }
+    const navs = document.querySelectorAll('div[role="navigation"]');
+    let firstWide = null;
+    for (let i = 0; i < navs.length; i += 1) {
+      const nav = navs[i];
+      if (nav.offsetWidth < 180) continue;
+      if (!firstWide) firstWide = nav;
+      if (nav.querySelector(THREAD_LINK_SELECTOR)) {
+        return nav;
+      }
+    }
+    return firstWide;
+  }
+
+  function queryMessengerThreadLinks() {
+    let links = null;
+    if (cachedThreadListRoot) {
+      if (cachedThreadListRoot.isConnected) {
+        links = cachedThreadListRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+        if (links.length === 0) {
+          cachedThreadListRoot = null;
+        }
+      } else {
+        cachedThreadListRoot = null;
+      }
+    }
+    if (!links || links.length === 0) {
+      const navRoot = findWideMessengerNavRoot();
+      if (navRoot) {
+        links = navRoot.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+      if (!links || links.length === 0) {
+        const navs = document.querySelectorAll('div[role="navigation"]');
+        for (let i = 0; i < navs.length; i += 1) {
+          const nav = navs[i];
+          if (nav.offsetWidth < 180 || nav === navRoot) continue;
+          const candidate = nav.querySelectorAll(THREAD_LINK_SELECTOR);
+          if (candidate.length > 0) {
+            links = candidate;
+            break;
+          }
+        }
+      }
+      if (!links || links.length === 0) {
+        links = document.querySelectorAll(THREAD_LINK_SELECTOR);
+      }
+    }
+    return links;
+  }
 
   function countUnreadMessengerThreads() {
     if (!isChatPath(window.location.pathname)) return 0;
@@ -1564,24 +1839,7 @@
     threadListUnreadDirty = false;
     lastPriority2UnreadScanTs = nowTs;
 
-    let links = null;
-    if (cachedThreadListRoot && cachedThreadListRoot.isConnected) {
-      links = cachedThreadListRoot.querySelectorAll(THREAD_LINK_SELECTOR);
-      if (links.length === 0) {
-        cachedThreadListRoot = null;
-      }
-    }
-    if (!links || links.length === 0) {
-      const navRoot =
-        (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
-        document.querySelector('div[role="navigation"]');
-      if (navRoot) {
-        links = navRoot.querySelectorAll(THREAD_LINK_SELECTOR);
-      }
-      if (!links || links.length === 0) {
-        links = document.querySelectorAll(THREAD_LINK_SELECTOR);
-      }
-    }
+    const links = queryMessengerThreadLinks();
 
     const seenThreads = new Set();
     let unreadCount = 0;
@@ -1620,6 +1878,12 @@
   }
 
   function syncUnreadCount() {
+    if (
+      isChatPath(window.location.pathname) &&
+      getKeptTopBannerOffset() !== lastAppliedKeptBannerOffset
+    ) {
+      scheduleSync(false, 50);
+    }
     const count = countUnreadMessengerThreads();
     if (count === null || count === lastSentUnreadCount) return;
     lastSentUnreadCount = count;
@@ -1835,11 +2099,16 @@
   // ---------------------------------------------------------------------------
   // Unified Inbox Integration (Active-Only Diffed Scraping + Lightbox Auto-Yield)
   // ---------------------------------------------------------------------------
+  let isTabActiveInApp = true;
   let unifiedModeActive = false;
   let unifiedScrapeTimer = null;
   let unifiedPollTimer = null;
   let lastUnifiedFingerprint = '';
   let lastOverlayYielded = false;
+  let messengerScrollResetCount = 0;
+  let lastSystemWakeTs = 0;
+  let wakeUnreadFollowupTimer = null;
+  let wakeUnifiedFollowupTimer = null;
 
   const MSG_TIME_TOKEN_RE =
     /^(?:vài\s+giây|vừa\s+xong|hôm\s+qua|hôm\s+nay|just\s+now|now|yesterday|today|<1m|\d+\s*(?:giây|phút|phut|giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|s|sec|m|p|min|h|g|hr|d|w|wk|mo|y|yr)|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d{1,2}\s+thg\s+\d{1,2}|t[2-7]|cn|thứ\s+[2-7]|chủ\s+nhật|mon|tue|wed|thu|fri|sat|sun)$/i;
@@ -1929,7 +2198,28 @@
       }
     }
 
-    const snippet = rest.join(' ').trim();
+    let snippet = rest.join(' ').trim();
+    if (!snippet) {
+      const emojiImgs = linkEl.querySelectorAll('img[alt]');
+      const emojiLimit = Math.min(emojiImgs.length, 12);
+      for (let i = 0; i < emojiLimit; i += 1) {
+        const img = emojiImgs[i];
+        const alt = (img.getAttribute('alt') || '').trim();
+        if (!alt || alt.length > 8) continue;
+        const ir = img.getBoundingClientRect();
+        if (
+          ir.width > 0 &&
+          ir.width <= 28 &&
+          ir.height > 0 &&
+          ir.height <= 28 &&
+          ir.left >= rowRect.left + 36 &&
+          ir.top >= textParts[0].top + 8
+        ) {
+          snippet = alt;
+          break;
+        }
+      }
+    }
     const unread = isRowUnread(rowEl, rowRect);
     const muted = Boolean(
       rowEl.querySelector(
@@ -1955,6 +2245,51 @@
     };
   }
 
+  function hasActiveMessengerSidebarSearch(mainEl, mainLeft) {
+    const searchInputs = document.querySelectorAll(
+      'input[type="search"], input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]'
+    );
+    for (let i = 0; i < searchInputs.length; i += 1) {
+      const input = searchInputs[i];
+      if (!(input instanceof HTMLInputElement)) continue;
+      if (!input.value || input.value.trim() === '') continue;
+      if (mainEl && mainEl.contains(input)) continue;
+      const r = input.getBoundingClientRect();
+      if (r.width > 0 && r.left < mainLeft) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isVerticalScroller(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    if (el.clientHeight < 160 || el.scrollHeight <= el.clientHeight + 20) return false;
+    const oy = window.getComputedStyle(el).overflowY;
+    return oy === 'auto' || oy === 'scroll' || oy === 'overlay' || el.scrollTop > 0;
+  }
+
+  function findMessengerListScroller(root, sampleLink) {
+    if (sampleLink) {
+      let cur = sampleLink.parentElement;
+      let depth = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 12) {
+        if (isVerticalScroller(cur)) return cur;
+        if (cur === root) break;
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    }
+    if (!root) return null;
+    if (isVerticalScroller(root)) return root;
+    const divs = root.querySelectorAll('div');
+    const limit = Math.min(divs.length, 60);
+    for (let i = 0; i < limit; i += 1) {
+      if (isVerticalScroller(divs[i])) return divs[i];
+    }
+    return null;
+  }
+
   function scrapeMessengerThreads() {
     if (!isChatPath(window.location.pathname)) {
       const isAuth =
@@ -1974,24 +2309,35 @@
     if (mainEl && mainLeft < 220) {
       return null;
     }
+    // Preserve baseline while user has an active sidebar search query.
+    if (hasActiveMessengerSidebarSearch(mainEl, mainLeft)) {
+      return null;
+    }
     const isSplit = mainLeft >= 180;
 
-    let links = null;
-    if (cachedThreadListRoot && cachedThreadListRoot.isConnected) {
-      links = cachedThreadListRoot.querySelectorAll(THREAD_LINK_SELECTOR);
-      if (links.length === 0) {
-        cachedThreadListRoot = null;
-      }
-    }
-    if (!links || links.length === 0) {
-      const navRoot =
-        (patchedSidebarEl && patchedSidebarEl.isConnected && patchedSidebarEl) ||
-        document.querySelector('div[role="navigation"]');
-      if (navRoot) {
-        links = navRoot.querySelectorAll(THREAD_LINK_SELECTOR);
-      }
-      if (!links || links.length === 0) {
-        links = document.querySelectorAll(THREAD_LINK_SELECTOR);
+    const links = queryMessengerThreadLinks();
+
+    if (unifiedModeActive) {
+      const listRoot =
+        (cachedThreadListRoot && cachedThreadListRoot.isConnected && cachedThreadListRoot) ||
+        findWideMessengerNavRoot();
+      const scroller = findMessengerListScroller(
+        listRoot,
+        links && links.length > 0 ? links[0] : null
+      );
+      if (scroller) {
+        if (scroller.scrollTop > 24) {
+          if (messengerScrollResetCount < 2) {
+            messengerScrollResetCount += 1;
+            scroller.scrollTop = 0;
+            scheduleUnifiedScrape(120, true);
+            return null;
+          }
+        } else {
+          messengerScrollResetCount = 0;
+        }
+      } else {
+        messengerScrollResetCount = 0;
       }
     }
 
@@ -2366,6 +2712,7 @@
 
   function stopUnifiedPolling() {
     unifiedScrapeBypassQuiet = false;
+    messengerScrollResetCount = 0;
     if (unifiedScrapeTimer) {
       clearTimeout(unifiedScrapeTimer);
       unifiedScrapeTimer = null;
@@ -2373,6 +2720,10 @@
     if (unifiedPollTimer) {
       clearInterval(unifiedPollTimer);
       unifiedPollTimer = null;
+    }
+    if (wakeUnifiedFollowupTimer) {
+      clearTimeout(wakeUnifiedFollowupTimer);
+      wakeUnifiedFollowupTimer = null;
     }
     clearOverlayCheckTimers();
   }
@@ -2438,6 +2789,59 @@
     },
     { capture: true, passive: true }
   );
+
+  window.__chathubSetActive = (active) => {
+    const wasActive = isTabActiveInApp;
+    isTabActiveInApp = Boolean(active);
+    if (isTabActiveInApp && !wasActive) {
+      threadListUnreadDirty = true;
+      scheduleUnreadSync(150);
+      if (unifiedModeActive) {
+        scheduleUnifiedScrape(220, true);
+      }
+    }
+  };
+
+  window.__chathubOnSystemWake = () => {
+    const now = performance.now();
+    if (lastSystemWakeTs > 0 && now - lastSystemWakeTs < 1500) return;
+    lastSystemWakeTs = now;
+
+    lastUnifiedFingerprint = '';
+    threadListUnreadDirty = true;
+    messengerScrollResetCount = 0;
+
+    if (navigator.onLine !== false) {
+      try {
+        window.dispatchEvent(new Event('online'));
+      } catch {}
+    }
+    updateOnlineStatusUi();
+
+    scheduleUnreadSync(200);
+    if (wakeUnreadFollowupTimer) {
+      clearTimeout(wakeUnreadFollowupTimer);
+    }
+    wakeUnreadFollowupTimer = setTimeout(() => {
+      wakeUnreadFollowupTimer = null;
+      threadListUnreadDirty = true;
+      scheduleUnreadSync(50);
+    }, 2600);
+
+    if (unifiedModeActive) {
+      scheduleUnifiedScrape(350, true);
+      if (wakeUnifiedFollowupTimer) {
+        clearTimeout(wakeUnifiedFollowupTimer);
+      }
+      wakeUnifiedFollowupTimer = setTimeout(() => {
+        wakeUnifiedFollowupTimer = null;
+        if (unifiedModeActive) {
+          lastUnifiedFingerprint = '';
+          scheduleUnifiedScrape(50, true);
+        }
+      }, 2800);
+    }
+  };
 
   window.__chathubRefreshUnified = () => {
     if (unifiedModeActive) {
@@ -2559,6 +2963,10 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       threadListUnreadDirty = true;
+      scheduleUnreadSync(200);
+      if (unifiedModeActive) {
+        scheduleUnifiedScrape(250);
+      }
     }
   });
   window.addEventListener(

@@ -51,15 +51,20 @@ mod macos {
     use std::collections::HashMap;
     use std::ptr::NonNull;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
-    use objc2::runtime::{NSObject, ProtocolObject};
+    use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
     use objc2::{define_class, msg_send, DeclaredClass, MainThreadOnly};
-    use objc2_app_kit::{NSApplication, NSToolbar, NSWindowToolbarStyle};
+    use objc2_app_kit::{
+        NSApplication, NSToolbar, NSWindowToolbarStyle, NSWorkspace,
+        NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
+    };
     use objc2_foundation::{
-        MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSError, NSObjectProtocol,
-        NSProcessInfo, NSString, NSURL, NSURLRequest, NSURLResponse,
+        MainThreadMarker, NSActivityOptions, NSArray, NSData, NSDate, NSError, NSNotification,
+        NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSProcessInfo, NSString, NSURL,
+        NSURLRequest, NSURLResponse,
     };
     use objc2_web_kit::{
         WKDownload, WKDownloadDelegate, WKNavigation, WKNavigationAction,
@@ -574,6 +579,71 @@ mod macos {
         Some(AppNapGuard { token })
     }
 
+    /// Retains NSWorkspace system/display wake observers and unregisters both tokens on drop.
+    pub struct WakeObserverGuard {
+        center: Retained<NSNotificationCenter>,
+        system_wake_token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+        screens_wake_token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    }
+
+    impl Drop for WakeObserverGuard {
+        fn drop(&mut self) {
+            let sys_obj: &AnyObject = self.system_wake_token.as_ref();
+            let scr_obj: &AnyObject = self.screens_wake_token.as_ref();
+            // SAFETY: Both tokens were returned by `addObserverForName:object:queue:usingBlock:`
+            // on `self.center` and are removed exactly once when the guard drops on shutdown.
+            unsafe {
+                self.center.removeObserver(sys_obj);
+                self.center.removeObserver(scr_obj);
+            }
+        }
+    }
+
+    pub fn install_wake_observer<F>(on_wake: F) -> Option<WakeObserverGuard>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _mtm = MainThreadMarker::new()?;
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let main_queue = NSOperationQueue::mainQueue();
+
+        let cb = Arc::new(on_wake);
+        let cb_sys = cb.clone();
+        let sys_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            cb_sys();
+        });
+        let scr_block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            cb();
+        });
+
+        // SAFETY: `NSWorkspaceDidWakeNotification` and `NSWorkspaceScreensDidWakeNotification` are
+        // AppKit static notification names; passing `None` for sender observes workspace wake events;
+        // `cb` is `Arc<F>` (`Send + Sync + 'static`) so both blocks are sound even if Foundation
+        // releases an `NSBlockOperation` off the main thread; `main_queue` dispatches callbacks on
+        // the main thread; both returned tokens are retained in `WakeObserverGuard` and removed in `Drop`.
+        let (system_wake_token, screens_wake_token) = unsafe {
+            let sys_token = center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                Some(&main_queue),
+                &sys_block,
+            );
+            let scr_token = center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceScreensDidWakeNotification),
+                None,
+                Some(&main_queue),
+                &scr_block,
+            );
+            (sys_token, scr_token)
+        };
+
+        Some(WakeObserverGuard {
+            center,
+            system_wake_token,
+            screens_wake_token,
+        })
+    }
+
     /// Configures a native macOS Unified Compact toolbar so the 3 traffic lights sit
     /// optically centered inside our 40px unified top bar without fragile frame hacks.
     pub fn configure_unified_titlebar(webview: &wry::WebView) {
@@ -634,6 +704,15 @@ mod fallback {
     pub struct AppNapGuard;
 
     pub fn prevent_app_nap() -> Option<AppNapGuard> {
+        None
+    }
+
+    pub struct WakeObserverGuard;
+
+    pub fn install_wake_observer<F>(_on_wake: F) -> Option<WakeObserverGuard>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         None
     }
 

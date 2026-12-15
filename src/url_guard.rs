@@ -13,6 +13,9 @@ const ALLOWED_PREFIXES: &[&str] = &[
     "/messenger",
     "/messenger_media",
     "/messenger_e2ee",
+    "/settings",
+    "/encrypted_backups",
+    "/secure_storage",
     "/groupcall",
     "/videocall",
     "/call",
@@ -828,5 +831,43 @@ mod tests {
         assert_eq!(r2, tmp.join("photo (1).jpg"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn allows_e2ee_backup_and_settings_urls_while_blocking_non_chat_facebook() {
+        let e2ee_settings_urls = [
+            "https://www.facebook.com/settings",
+            "https://www.facebook.com/settings/privacy/encrypted_backups/",
+            "https://www.facebook.com/encrypted_backups/restore/",
+            "https://www.facebook.com/secure_storage/pin/",
+        ];
+        for url in e2ee_settings_urls {
+            assert!(is_allowed_in_app_url(url), "expected in-app allowed: {url}");
+            assert!(
+                is_allowed_subframe_url(ServiceId::Messenger, url),
+                "expected subframe allowed: {url}"
+            );
+            assert!(
+                !is_chat_page_url(url),
+                "settings/backup page must not be classified as chat page: {url}"
+            );
+        }
+
+        let still_blocked = [
+            "https://www.facebook.com/",
+            "https://www.facebook.com/home.php",
+            "https://www.facebook.com/watch",
+            "https://www.facebook.com/reel/123",
+            "https://www.facebook.com/marketplace",
+            "https://www.facebook.com/groups/feed/",
+            "https://www.facebook.com/gaming",
+        ];
+        for url in still_blocked {
+            assert!(!is_allowed_in_app_url(url), "expected in-app blocked: {url}");
+            assert!(
+                !is_allowed_subframe_url(ServiceId::Messenger, url),
+                "expected subframe blocked: {url}"
+            );
+        }
     }
 }

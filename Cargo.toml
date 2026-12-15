@@ -22,10 +22,13 @@ dirs = "7.0"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
+    "block2",
     "NSArray",
     "NSData",
     "NSDate",
     "NSError",
+    "NSNotification",
+    "NSOperation",
     "NSProcessInfo",
     "NSSet",
     "NSString",
@@ -33,7 +36,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSURLRequest",
     "NSURLResponse",
 ] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSToolbar", "NSWindow"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSToolbar", "NSWindow", "NSWorkspace"] }
 objc2-web-kit = { version = "0.3", features = [
     "block2",
     "objc2-app-kit",

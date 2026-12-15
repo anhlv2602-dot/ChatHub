@@ -153,10 +153,13 @@
     });
   } catch {}
 
+  let allowSyntheticVisibility = false;
   document.addEventListener(
     'visibilitychange',
     (event) => {
-      event.stopImmediatePropagation();
+      if (!allowSyntheticVisibility) {
+        event.stopImmediatePropagation();
+      }
     },
     true
   );
@@ -611,7 +614,55 @@
     return false;
   };
 
+  let lastZaloResumeSyncTs = 0;
+  let zaloWakeFollowupTimer = null;
+
+  function triggerZaloResumeSync(force) {
+    const now = performance.now();
+    if (!force && lastZaloResumeSyncTs > 0 && now - lastZaloResumeSyncTs < 1500) {
+      return;
+    }
+    lastZaloResumeSyncTs = now;
+
+    try {
+      allowSyntheticVisibility = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    } catch {
+      // Ignore synthetic dispatch failures in restricted frames.
+    } finally {
+      allowSyntheticVisibility = false;
+    }
+
+    if (navigator.onLine !== false) {
+      try {
+        window.dispatchEvent(new Event('online'));
+      } catch {}
+    } else {
+      notifyConnectionState();
+    }
+
+    tryAutoActivateZalo(true);
+    syncUnreadCount();
+    if (unifiedModeActive) {
+      lastUnifiedFingerprint = '';
+      zaloScrollResetCount = 0;
+      scheduleZaloUnifiedScrape(400, true);
+    }
+  }
+
+  window.__chathubOnSystemWake = () => {
+    triggerZaloResumeSync(true);
+    if (zaloWakeFollowupTimer) {
+      clearTimeout(zaloWakeFollowupTimer);
+    }
+    zaloWakeFollowupTimer = setTimeout(() => {
+      zaloWakeFollowupTimer = null;
+      triggerZaloResumeSync(true);
+    }, 2600);
+  };
+
   window.__chathubSetActive = (active) => {
+    const wasActive = isTabActiveInApp;
     isTabActiveInApp = Boolean(active);
     if (isTabActiveInApp) {
       if (isZaloRailEffectivelyHidden() && window.innerWidth >= targetSidebarX + 360) {
@@ -625,8 +676,12 @@
           }
         }
       }
+      if (!wasActive) {
+        triggerZaloResumeSync(false);
+      }
       setTimeout(() => tryAutoActivateZalo(true), 60);
       setTimeout(() => tryAutoActivateZalo(true), 400);
+      setTimeout(() => dismissZaloPcDownloadBanner(false), 120);
     }
   };
 
@@ -674,6 +729,9 @@
         scheduleZaloRailSync(80, [400]);
       }
     }
+    if (isTabActiveInApp) {
+      dismissZaloPcDownloadBanner(false);
+    }
     const count = readZaloUnreadCount();
     if (count === lastSentUnreadCount) return;
     lastSentUnreadCount = count;
@@ -686,51 +744,128 @@
 
   // Auto-dismiss Zalo Web's "Sử dụng Zalo PC ... Tải ngay" top nag banner so
   // the workspace feels native and reclaims vertical height cleanly via Zalo's own close handler.
-  let nagDismissAttempts = 0;
-  function dismissZaloPcDownloadBanner() {
-    if (!document.body || nagDismissAttempts >= 12) return;
-    nagDismissAttempts += 1;
+  const ZALO_PC_NAG_HINT_RE = /tải\s*ngay|download|lưu\s*trữ|dữ\s*liệu\s*trò\s*chuyện/i;
+  let lastNagDismissCheckTs = 0;
 
-    const vw = window.innerWidth;
-    const candidates = document.querySelectorAll('div, header, section');
-    const limit = Math.min(candidates.length, 260);
-    for (let i = 0; i < limit; i += 1) {
-      const el = candidates[i];
-      const rect = el.getBoundingClientRect();
-      if (rect.top > 8 || rect.height < 24 || rect.height > 64 || rect.width < vw * 0.65) {
-        continue;
-      }
-      const txt = (el.textContent || '').trim();
-      if (!txt || txt.length > 260) continue;
-      const isZaloPcNag =
-        /zalo\s*pc/i.test(txt) &&
-        (/tải\s*ngay/i.test(txt) || /download/i.test(txt) || /lưu\s*trữ/i.test(txt));
-      if (!isZaloPcNag) continue;
-
-      // Prefer clicking Zalo's native close button inside the banner so React recalculates layout.
-      const closeTargets = el.querySelectorAll('button, [role="button"], i, span, div, svg');
-      let clicked = false;
-      for (const c of closeTargets) {
-        const cr = c.getBoundingClientRect();
-        if (
-          cr.width >= 10 &&
-          cr.width <= 42 &&
-          cr.height >= 10 &&
-          cr.height <= 42 &&
-          cr.right >= rect.right - 48
-        ) {
-          try {
-            c.click();
-            clicked = true;
-            break;
-          } catch {}
-        }
-      }
-      if (!clicked) {
-        el.style.setProperty('display', 'none', 'important');
-      }
-      return;
+  function matchesZaloPcNagBanner(el, vw) {
+    if (!(el instanceof Element) || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (
+      rect.top < -4 ||
+      rect.top > 48 ||
+      rect.height < 24 ||
+      rect.height > 84 ||
+      rect.width < Math.min(340, vw * 0.42)
+    ) {
+      return false;
     }
+    const txt = (el.textContent || '').trim();
+    if (!txt || txt.length > 320) return false;
+    return /zalo\s*pc/i.test(txt) && ZALO_PC_NAG_HINT_RE.test(txt);
+  }
+
+  function findZaloPcNagBanner() {
+    if (!document.body) return null;
+    const vw = window.innerWidth;
+    if (vw < 320) return null;
+
+    // Pass 1 (O(1), <0.05ms): hit-test top strip across full window & right chat pane.
+    const probePoints = [
+      [Math.round(vw * 0.5), 18],
+      [Math.round(vw * 0.68), 18],
+      [Math.round(vw * 0.5), 34],
+      [Math.round(vw * 0.68), 34],
+    ];
+    for (let i = 0; i < probePoints.length; i += 1) {
+      const [px, py] = probePoints[i];
+      if (px <= 0 || px >= vw) continue;
+      const hit = document.elementFromPoint(px, py);
+      if (!(hit instanceof Element)) continue;
+      let cur = hit;
+      let best = null;
+      let depth = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement && depth < 12) {
+        if (matchesZaloPcNagBanner(cur, vw)) {
+          best = cur;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      if (best) return best;
+    }
+
+    // Pass 2: targeted selector fallback (never scans thousands of unrelated sidebar divs).
+    const candidates = document.querySelectorAll(
+      '[class*="banner" i], [class*="notice" i], [class*="download" i], [class*="zpc" i], [class*="tip" i], [data-id*="Banner" i], [data-id*="Download" i]'
+    );
+    const limit = Math.min(candidates.length, 80);
+    for (let i = 0; i < limit; i += 1) {
+      if (matchesZaloPcNagBanner(candidates[i], vw)) {
+        return candidates[i];
+      }
+    }
+    return null;
+  }
+
+  function dismissZaloPcDownloadBanner(force) {
+    if (!document.body) return false;
+    const now = performance.now();
+    if (!force && now - lastNagDismissCheckTs < 1500) return false;
+    lastNagDismissCheckTs = now;
+
+    const banner = findZaloPcNagBanner();
+    if (!banner) return false;
+
+    const rect = banner.getBoundingClientRect();
+    const closeTargets = Array.from(
+      banner.querySelectorAll(
+        '[class*="close" i], [data-id*="close" i], button, [role="button"], i, svg, span, div'
+      )
+    );
+    let closeBtn = null;
+    for (let i = closeTargets.length - 1; i >= 0; i -= 1) {
+      const c = closeTargets[i];
+      const cr = c.getBoundingClientRect();
+      if (
+        cr.width >= 8 &&
+        cr.width <= 48 &&
+        cr.height >= 8 &&
+        cr.height <= 48 &&
+        cr.right >= rect.right - 64
+      ) {
+        closeBtn = c;
+        break;
+      }
+    }
+
+    if (closeBtn) {
+      try {
+        const cr = closeBtn.getBoundingClientRect();
+        const opts = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          button: 0,
+          which: 1,
+          clientX: Math.round(cr.left + cr.width * 0.5),
+          clientY: Math.round(cr.top + cr.height * 0.5),
+        };
+        closeBtn.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 }));
+        closeBtn.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+        closeBtn.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
+      } catch {}
+    }
+
+    // Fallback: if Zalo did not unmount the banner via its close handler, collapse it cleanly
+    // and trigger a synthetic resize so chat height expands to fill the reclaimed strip.
+    setTimeout(() => {
+      if (banner.isConnected && banner.getBoundingClientRect().height > 0) {
+        banner.style.setProperty('display', 'none', 'important');
+        dispatchSyntheticResize();
+      }
+    }, 140);
+    return true;
   }
 
   // Open non-Zalo links clicked inside chats in the user's default browser.
@@ -892,9 +1027,10 @@
   let lastUnifiedFingerprint = '';
   let lastOverlayYielded = false;
   let lastZaloUserInputTs = 0;
+  let zaloScrollResetCount = 0;
 
   const ZALO_TIME_RE =
-    /^(?:vài\s+giây|vừa\s+xong|hôm\s+qua|hôm\s+nay|just\s+now|now|yesterday|today|\d+\s*(?:giây|phút|phut|giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|s|m|p|h|g|d|w)|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|t[2-7]|cn)$/i;
+    /^(?:vài\s+giây|vừa\s+xong|hôm\s+qua|hôm\s+nay|just\s+now|now|yesterday|today|\d+\s*(?:giây|phút|phut|giờ|gio|ngày|ngay|tuần|tuan|tháng|thang|năm|nam|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?|s|m|p|h|g|d|w|y)|\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|t[2-7]|cn)(?:\s+(?:trước|truoc|ago))?$/i;
   const ZALO_PROMO_RE = /(?:zbusiness|nâng\s+cấp\s+ngay|ưu\s+đãi\s+sắp\s+kết\s+thúc)/i;
 
   function markZaloUserInput() {
@@ -1185,6 +1321,44 @@
       }
     }
 
+    // Fallback for muted groups that render only a small solid circular unread dot (no number/N).
+    if (!unread) {
+      for (let i = 0; i < candidates.length; i += 1) {
+        const dot = candidates[i];
+        if (!dot || dot.childElementCount > 0) continue;
+        if ((dot.textContent || '').trim() !== '') continue;
+        const ow = dot.offsetWidth;
+        const oh = dot.offsetHeight;
+        if (ow < 6 || ow > 14 || oh < 6 || oh > 14 || Math.abs(ow - oh) > 2) continue;
+        const dr = dot.getBoundingClientRect();
+        if (dr.left < rightThreshold || dr.width < 6 || dr.width > 14 || dr.height < 6 || dr.height > 14) {
+          continue;
+        }
+        const dcs = window.getComputedStyle(dot);
+        if (dcs.backgroundImage && dcs.backgroundImage !== 'none') continue;
+        const rawBr = (dcs.borderTopLeftRadius || dcs.borderRadius || '').trim();
+        const brPx = rawBr.endsWith('%')
+          ? (parseFloat(rawBr) / 100) * dr.width
+          : parseFloat(rawBr) || 0;
+        if (brPx < dr.width / 2 - 1) continue;
+        const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(
+          dcs.backgroundColor || ''
+        );
+        if (!m) continue;
+        const r = Number(m[1]);
+        const g = Number(m[2]);
+        const b = Number(m[3]);
+        const a = m[4] === undefined ? 1 : Number(m[4]);
+        if (a < 0.75) continue;
+        const isNearWhite = r >= 235 && g >= 235 && b >= 235;
+        const isGreenOnlineDot = g >= 150 && g > r + 30 && g > b + 30;
+        if (!isNearWhite && !isGreenOnlineDot) {
+          unread = true;
+          break;
+        }
+      }
+    }
+
     const muted = Boolean(
       rowEl.querySelector('[class*="mute" i], [class*="bell-off" i], [class*="bell-slash" i]')
     );
@@ -1265,15 +1439,38 @@
         diag: `auth url=${window.location.hostname} vw=${window.innerWidth} vh=${window.innerHeight}`,
       };
     }
+    // Preserve Unified baseline while user has an active search query in Zalo's sidebar.
+    const searchInput = document.getElementById('contact-search-input');
+    if (searchInput instanceof HTMLInputElement && searchInput.value.trim() !== '') {
+      return null;
+    }
     const root = findZaloConversationListRoot();
     if (!root) {
       return {
         status: 'loading',
         threads: [],
-        diag: `no_root search=${Boolean(document.getElementById('contact-search-input'))} vw=${window.innerWidth} vh=${window.innerHeight}`,
+        diag: `no_root search=${Boolean(searchInput)} vw=${window.innerWidth} vh=${window.innerHeight}`,
       };
     }
     attachZaloConvListObserver(root);
+
+    if (unifiedModeActive && !isStepScrollingZalo) {
+      const scroller = findZaloListScroller(root);
+      if (scroller) {
+        if (scroller.scrollTop > 24) {
+          if (zaloScrollResetCount < 2) {
+            zaloScrollResetCount += 1;
+            scroller.scrollTop = 0;
+            scheduleZaloUnifiedScrape(120, true);
+            return null;
+          }
+        } else {
+          zaloScrollResetCount = 0;
+        }
+      } else {
+        zaloScrollResetCount = 0;
+      }
+    }
 
     const rows = collectZaloConversationRows(root);
     const threads = [];
@@ -1566,6 +1763,7 @@
       return;
     }
     const snapshot = scrapeZaloThreads();
+    if (!snapshot) return;
     const fp = nativeStringify({ status: snapshot.status, threads: snapshot.threads });
     if (!force && fp === lastUnifiedFingerprint) return;
     lastUnifiedFingerprint = fp;
@@ -1603,6 +1801,7 @@
   function stopZaloUnifiedPolling() {
     cancelZaloStepScroll(true);
     unifiedScrapeBypassQuiet = false;
+    zaloScrollResetCount = 0;
     if (unifiedScrapeTimer) {
       clearTimeout(unifiedScrapeTimer);
       unifiedScrapeTimer = null;
@@ -2072,9 +2271,10 @@
     observeTitle();
     observeActivateModal();
     tryAutoActivateZalo(true);
-    dismissZaloPcDownloadBanner();
-    setTimeout(dismissZaloPcDownloadBanner, 800);
-    setTimeout(dismissZaloPcDownloadBanner, 2200);
+    dismissZaloPcDownloadBanner(true);
+    setTimeout(() => dismissZaloPcDownloadBanner(true), 800);
+    setTimeout(() => dismissZaloPcDownloadBanner(true), 2500);
+    setTimeout(() => dismissZaloPcDownloadBanner(true), 6000);
   });
 
   if (document.readyState !== 'loading') {
@@ -2084,7 +2284,7 @@
     observeTitle();
     observeActivateModal();
     tryAutoActivateZalo(true);
-    dismissZaloPcDownloadBanner();
+    dismissZaloPcDownloadBanner(true);
   } else {
     window.addEventListener(
       'DOMContentLoaded',
@@ -2095,7 +2295,7 @@
         observeTitle();
         observeActivateModal();
         tryAutoActivateZalo(true);
-        dismissZaloPcDownloadBanner();
+        dismissZaloPcDownloadBanner(true);
       },
       { once: true }
     );

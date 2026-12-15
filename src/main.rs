@@ -21,7 +21,9 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
 };
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{
+    BackgroundThrottlingPolicy, NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
+};
 
 #[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExtMacOS};
@@ -42,8 +44,8 @@ use url_guard::{
 };
 use webview_mac::{
     clear_service_data_and_then, configure_unified_titlebar, install_mac_delegates,
-    is_nsapp_hidden, prevent_app_nap, release_download_destination, reserve_download_destination,
-    start_download_url, unhide_nsapp, ServiceWebViewHandles,
+    install_wake_observer, is_nsapp_hidden, prevent_app_nap, release_download_destination,
+    reserve_download_destination, start_download_url, unhide_nsapp, ServiceWebViewHandles,
 };
 use window_state::{
     capture_normal_bounds, load_window_state, save_window_state, WindowBounds, MIN_HEIGHT,
@@ -56,6 +58,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const WARMUP_DELAY: Duration = Duration::from_millis(1800);
 const TOOLTIP_RESET_DELAY: Duration = Duration::from_secs(6);
 const VISIBILITY_SYNC_DELAY: Duration = Duration::from_millis(350);
+const SYSTEM_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
+const WAKE_REFRESH_DELAY: Duration = Duration::from_millis(2200);
 const MAX_TRACKED_DOWNLOAD_ENTRIES: usize = 128;
 const MAX_CRASH_RELOADS_PER_WINDOW: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(30);
@@ -125,6 +129,7 @@ enum UserEvent {
     RetryLoad(ServiceId),
     MenuAction(MenuAction),
     TrayToggle,
+    SystemWake,
     SmokeTestDone,
 }
 
@@ -425,6 +430,7 @@ fn build_service_runtime(
     let builder = WebViewBuilder::new()
         .with_bounds(content_rect)
         .with_user_agent(SAFARI_USER_AGENT)
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
         .with_url(initial_url)
         .with_initialization_script(&init_script)
         .with_navigation_handler(move |url| {
@@ -863,19 +869,30 @@ fn maybe_switch_away_from_offline_service(
     true
 }
 
-fn sync_zalo_active_state(
+fn sync_single_service_active_state(
     window: &Window,
     active_tab: ViewTab,
     active_service: ServiceId,
-    zalo: &ServiceRuntime,
+    rt: &ServiceRuntime,
 ) {
-    if zalo.deferred_load {
+    if rt.deferred_load {
         return;
     }
-    let active = (active_service == ServiceId::Zalo || active_tab == ViewTab::Unified)
+    let active = (active_service == rt.service || active_tab == ViewTab::Unified)
         && is_app_window_visible(window);
     let script = format!("window.__chathubSetActive && window.__chathubSetActive({active});");
-    let _ = zalo.webview.evaluate_script(&script);
+    let _ = rt.webview.evaluate_script(&script);
+}
+
+fn sync_service_active_states(
+    window: &Window,
+    active_tab: ViewTab,
+    active_service: ServiceId,
+    messenger: &ServiceRuntime,
+    zalo: &ServiceRuntime,
+) {
+    sync_single_service_active_state(window, active_tab, active_service, messenger);
+    sync_single_service_active_state(window, active_tab, active_service, zalo);
 }
 
 fn sync_zalo_sidebar_width(zalo: &ServiceRuntime, width: Option<u32>) {
@@ -1224,6 +1241,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         prevent_app_nap()
     };
+    let _wake_observer_guard = if is_smoke_test {
+        None
+    } else {
+        let wake_proxy = proxy.clone();
+        install_wake_observer(move || {
+            let _ = wake_proxy.send_event(UserEvent::SystemWake);
+        })
+    };
 
     let mut is_quitting = false;
     let mut zoom_level: f64 = 1.0;
@@ -1236,6 +1261,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
     let mut tooltip_reset_deadline: Option<Instant> = None;
     let mut visibility_sync_deadline: Option<Instant> = None;
+    let mut wake_refresh_deadline: Option<Instant> = None;
+    let mut last_system_wake: Option<Instant> = None;
     let mut last_focus_refresh: Option<Instant> = None;
     let mut last_topbar_state: Option<TopbarUiState> = None;
     let mut messenger_sidebar_width: Option<u32> = None;
@@ -1244,6 +1271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     event_loop.run(move |event, _, control_flow| {
         let _keep_app_nap_guard = &_app_nap_guard;
+        let _keep_wake_observer_guard = &_wake_observer_guard;
         let mut should_exit = false;
 
         match event {
@@ -1263,7 +1291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if cfg!(target_os = "macos") && !is_quitting {
                     window.set_visible(false);
                     tray_toggle_item.set_text("Hiện ChatHub");
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     sync_unified_service_scrapers(&mut unified, &messenger, &zalo, false, false);
                 } else {
                     should_exit = true;
@@ -1375,7 +1403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sidebar_metrics,
                     is_active_service_collapsed(active_service, &messenger, &zalo),
                 );
-                sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                 sync_unified_service_scrapers(&mut unified, &messenger, &zalo, scrapers_on, false);
 
                 if focused {
@@ -1414,7 +1442,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let _ = active_rt.webview.focus();
                 tray_toggle_item.set_text("Ẩn ChatHub");
-                sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                 let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                 let scrapers_on = should_enable_unified_scrapers(
                     &window,
@@ -1571,7 +1599,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                 }
                 UserEvent::OpenUnifiedThread {
                     service,
@@ -1673,7 +1701,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &zalo,
                         false,
                     );
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     if !is_smoke_test && prev_service != active_service {
                         save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
                     }
@@ -1739,7 +1767,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &zalo,
                         false,
                     );
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     if !is_smoke_test {
                         save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
                     }
@@ -1834,9 +1862,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &zalo,
                             false,
                         );
-                        if service == ServiceId::Zalo {
-                            sync_zalo_active_state(&window, active_tab, active_service, &zalo);
-                            sync_zalo_sidebar_width(&zalo, messenger_sidebar_width);
+                        match service {
+                            ServiceId::Messenger => {
+                                sync_single_service_active_state(
+                                    &window,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                );
+                            }
+                            ServiceId::Zalo => {
+                                sync_single_service_active_state(
+                                    &window,
+                                    active_tab,
+                                    active_service,
+                                    &zalo,
+                                );
+                                sync_zalo_sidebar_width(&zalo, messenger_sidebar_width);
+                            }
                         }
                         let sidebar_w =
                             compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
@@ -1923,7 +1966,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &mut zalo,
                             ) {
                                 unified.aggregator.clear_active_override();
-                                sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                                sync_service_active_states(
+                                    &window,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                );
                             }
                             let sidebar_w =
                                 compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
@@ -2041,7 +2090,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &mut zalo,
                         ) {
                             unified.aggregator.clear_active_override();
-                            sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                            sync_service_active_states(
+                                &window,
+                                active_tab,
+                                active_service,
+                                &messenger,
+                                &zalo,
+                            );
                         }
                         let sidebar_w =
                             compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
@@ -2301,7 +2356,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = active_rt.webview.focus();
                         tray_toggle_item.set_text("Ẩn ChatHub");
                     }
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     let scrapers_on = should_enable_unified_scrapers(
                         &window,
@@ -2395,7 +2450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window.set_title(&format!("ChatHub — {}", active_tab.display_name()));
                         sync_unified_service_scrapers(&mut unified, &messenger, &zalo, false, false);
                     }
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     let sidebar_w = compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     sync_unified_overlay(
                         &window,
@@ -2475,7 +2530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             scrapers_on,
                             false,
                         );
-                        sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                        sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     }
                     MenuAction::Reload => {
                         let was_offline = {
@@ -2661,6 +2716,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         should_exit = true;
                     }
                 },
+                UserEvent::SystemWake => {
+                    let now = Instant::now();
+                    let debounced = last_system_wake
+                        .is_some_and(|prev| now.duration_since(prev) < SYSTEM_WAKE_DEBOUNCE);
+                    if !debounced {
+                        last_system_wake = Some(now);
+                        let wake_script =
+                            "window.__chathubOnSystemWake && window.__chathubOnSystemWake();";
+                        if !messenger.deferred_load && !messenger.is_offline_page {
+                            let _ = messenger.webview.evaluate_script(wake_script);
+                        }
+                        if !zalo.deferred_load && !zalo.is_offline_page {
+                            let _ = zalo.webview.evaluate_script(wake_script);
+                        }
+                        wake_refresh_deadline = Some(now + WAKE_REFRESH_DELAY);
+                    }
+                }
                 UserEvent::SmokeTestDone => {
                     let guards_ok = run_smoke_test_guards();
                     println!(
@@ -2721,7 +2793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if now >= deadline {
                     visibility_sync_deadline = None;
                     sync_tray_toggle_label(&window, &tray_toggle_item);
-                    sync_zalo_active_state(&window, active_tab, active_service, &zalo);
+                    sync_service_active_states(&window, active_tab, active_service, &messenger, &zalo);
                     let sidebar_metrics =
                         compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                     let scrapers_on = should_enable_unified_scrapers(
@@ -2739,10 +2811,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            if let Some(deadline) = wake_refresh_deadline {
+                if now >= deadline {
+                    wake_refresh_deadline = None;
+                    if active_tab == ViewTab::Unified && is_app_window_visible(&window) {
+                        let script =
+                            "window.__chathubRefreshUnified && window.__chathubRefreshUnified();";
+                        if !messenger.deferred_load && !messenger.is_offline_page {
+                            let _ = messenger.webview.evaluate_script(script);
+                        }
+                        if !zalo.deferred_load && !zalo.is_offline_page {
+                            let _ = zalo.webview.evaluate_script(script);
+                        }
+                    }
+                }
+            }
 
             let next_deadline = compute_next_deadline(
-                compute_next_deadline(save_deadline, warmup_deadline),
-                compute_next_deadline(tooltip_reset_deadline, visibility_sync_deadline),
+                compute_next_deadline(
+                    compute_next_deadline(save_deadline, warmup_deadline),
+                    compute_next_deadline(tooltip_reset_deadline, visibility_sync_deadline),
+                ),
+                wake_refresh_deadline,
             );
             if let Some(next_deadline) = next_deadline {
                 *control_flow = ControlFlow::WaitUntil(next_deadline);

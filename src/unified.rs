@@ -300,6 +300,20 @@ impl UnifiedAggregator {
             });
         }
 
+        let existing_non_empty = match service {
+            ServiceId::Messenger => !self.messenger_threads.is_empty(),
+            ServiceId::Zalo => !self.zalo_threads.is_empty(),
+        };
+        // Guard against transient empty Loading snapshots wiping cached threads after a baseline
+        // has already been established (e.g. while virtualizer remounts or page recovers from wake).
+        if sanitized.is_empty()
+            && status == ServiceFeedStatus::Loading
+            && has_baseline
+            && existing_non_empty
+        {
+            return;
+        }
+
         // Update hybrid monotonic event clock for each observed thread.
         // Compute unpinned_index per service so pinned chats (e.g. Zalo "My Documents" at row 0)
         // never block real new messages landing right underneath them from being recognized as top.
@@ -333,34 +347,44 @@ impl UnifiedAggregator {
                     let is_old_thread = parsed_age_secs.is_some_and(|age| age >= 600);
                     let is_fresh_or_pending_time =
                         parsed_age_secs.is_none_or(|age| age <= 180);
+                    let is_clock_time = is_clock_time_label(&item.time_label);
 
                     let snippet_changed =
                         !item.snippet.is_empty() && item.snippet != entry.last_snippet;
                     let unread_escalated = (!entry.last_unread && item.unread)
                         || (item.unread_count > entry.last_unread_count);
                     let time_changed = entry.last_time_label != item.time_label;
-                    let age_decreased = matches!(
-                        (parsed_age_secs, entry.last_age_secs),
-                        (Some(curr), Some(prev)) if curr < prev
-                    );
+                    let age_decreased = !is_clock_time
+                        && matches!(
+                            (parsed_age_secs, entry.last_age_secs),
+                            (Some(curr), Some(prev)) if curr < prev
+                        );
                     let moved_to_top = has_baseline
                         && !item.pinned
-                        && unpinned_index == 0
-                        && entry.last_unpinned_index > 0
+                        && unpinned_index <= 1
+                        && entry.last_unpinned_index > unpinned_index
                         && entry.last_unpinned_index != usize::MAX;
+                    let live_clock_top_event = has_baseline
+                        && !item.pinned
+                        && is_clock_time
+                        && unpinned_index <= 2
+                        && (snippet_changed
+                            || unread_escalated
+                            || (is_clock_time_label(&entry.last_time_label) && time_changed));
 
-                    let live_top_event = has_baseline
-                        && !is_old_thread
-                        && ((is_fresh_age
-                            && (snippet_changed
-                                || unread_escalated
-                                || (unpinned_index <= 1 && time_changed)))
-                            || (unpinned_index == 0
-                                && is_fresh_or_pending_time
-                                && (snippet_changed || unread_escalated))
-                            || (moved_to_top
-                                && is_fresh_age
-                                && (snippet_changed || unread_escalated || time_changed)));
+                    let live_top_event = live_clock_top_event
+                        || (has_baseline
+                            && !is_old_thread
+                            && ((is_fresh_age
+                                && (snippet_changed
+                                    || unread_escalated
+                                    || (unpinned_index <= 1 && time_changed)))
+                                || (unpinned_index == 0
+                                    && is_fresh_or_pending_time
+                                    && (snippet_changed || unread_escalated))
+                                || (moved_to_top
+                                    && is_fresh_age
+                                    && (snippet_changed || unread_escalated || time_changed))));
 
                     if live_top_event {
                         // Live message event right now: stamp exact millisecond monotonically.
@@ -368,7 +392,7 @@ impl UnifiedAggregator {
                     } else if moved_to_top
                         && (snippet_changed || unread_escalated || age_decreased)
                     {
-                        // Thread jumped to #1 while away (e.g. 4–9m ago): place accurately at estimated_ms
+                        // Thread jumped to #1/#2 while away (e.g. 4–9m ago): place accurately at estimated_ms
                         // (or now_ms if timestamp is pending/unknown) without jumping ahead of fresher chats.
                         let target_ms = if parsed_age_secs.is_some() {
                             estimated_ms
@@ -377,7 +401,10 @@ impl UnifiedAggregator {
                         };
                         entry.sort_ms = target_ms.max(entry.sort_ms.saturating_add(1));
                     } else if let Some(curr_age) = parsed_age_secs {
-                        if curr_age >= 600 && entry.sort_ms > estimated_ms.saturating_add(300_000) {
+                        if curr_age >= 600
+                            && !is_clock_time
+                            && entry.sort_ms > estimated_ms.saturating_add(300_000)
+                        {
                             // Correct any stale over-fresh baseline once an old timestamp (>=10m) resolves.
                             entry.sort_ms = estimated_ms;
                         } else if age_decreased
@@ -489,6 +516,8 @@ impl UnifiedAggregator {
                 self.messenger_threads = sanitized;
                 if !self.messenger_threads.is_empty() {
                     self.messenger_has_baseline = true;
+                } else if effective_status == ServiceFeedStatus::Auth {
+                    self.messenger_has_baseline = false;
                 }
                 self.messenger_status = effective_status;
             }
@@ -496,6 +525,8 @@ impl UnifiedAggregator {
                 self.zalo_threads = sanitized;
                 if !self.zalo_threads.is_empty() {
                     self.zalo_has_baseline = true;
+                } else if effective_status == ServiceFeedStatus::Auth {
+                    self.zalo_has_baseline = false;
                 }
                 self.zalo_status = effective_status;
             }
@@ -674,6 +705,31 @@ fn estimate_timestamp_ms(now_ms: u64, age_secs: Option<u64>, native_index: usize
         .saturating_sub(index_penalty_ms)
 }
 
+/// Returns true for 24-hour clock labels like `"11:42"` or `"9:05"` (synced with the
+/// `"HH:MM"` branch in `parse_relative_time_age_secs`).
+fn is_clock_time_label(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(['·', '•', '-', '–', '—', ' '])
+        .trim();
+    let Some((hours_raw, mins_raw)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let hours_part = hours_raw.trim();
+    let mins_part = mins_raw.trim();
+    if !(1..=2).contains(&hours_part.len())
+        || mins_part.len() != 2
+        || !hours_part.chars().all(|c| c.is_ascii_digit())
+        || !mins_part.chars().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    matches!(
+        (hours_part.parse::<u8>(), mins_part.parse::<u8>()),
+        (Ok(h), Ok(m)) if h <= 23 && m <= 59
+    )
+}
+
 /// Normalizes Messenger and Zalo relative Vietnamese/English timestamps into approximate age in seconds.
 pub fn parse_relative_time_age_secs(raw: &str) -> Option<u64> {
     let cleaned = raw
@@ -691,9 +747,15 @@ pub fn parse_relative_time_age_secs(raw: &str) -> Option<u64> {
         .trim_start_matches(['·', '•', '-', '–', '—', ' '])
         .trim()
         .to_lowercase();
+    let lower = lower
+        .strip_suffix(" trước")
+        .or_else(|| lower.strip_suffix(" truoc"))
+        .or_else(|| lower.strip_suffix(" ago"))
+        .unwrap_or(&lower)
+        .trim();
 
     if matches!(
-        lower.as_str(),
+        lower,
         "vài giây" | "vừa xong" | "ngay bây giờ" | "just now" | "now" | "<1m" | "< 1m"
     ) {
         return Some(5);
@@ -748,11 +810,8 @@ pub fn parse_relative_time_age_secs(raw: &str) -> Option<u64> {
                 return Some(value.saturating_mul(365 * 86_400));
             }
             // "HH:MM" clock format (same day)
-            if let Some(rest_mins) = unit.strip_prefix(':') {
-                let mins_part = rest_mins.trim();
-                if mins_part.len() == 2 && mins_part.chars().all(|c| c.is_ascii_digit()) {
-                    return Some(1_800);
-                }
+            if is_clock_time_label(lower) {
+                return Some(1_800);
             }
             // "DD/MM" or "DD/MM/YYYY" or "D thg M"
             if unit.starts_with('/') || unit.starts_with("thg") {
@@ -763,7 +822,7 @@ pub fn parse_relative_time_age_secs(raw: &str) -> Option<u64> {
 
     // Short weekday labels (Vietnamese / English) -> within the last few days.
     if matches!(
-        lower.as_str(),
+        lower,
         "t2" | "t3"
             | "t4"
             | "t5"
@@ -830,7 +889,10 @@ mod tests {
     #[test]
     fn parses_vietnamese_and_english_relative_times() {
         assert_eq!(parse_relative_time_age_secs("Vài giây"), Some(5));
+        assert_eq!(parse_relative_time_age_secs("Vài giây trước"), Some(5));
         assert_eq!(parse_relative_time_age_secs("· 1 phút"), Some(60));
+        assert_eq!(parse_relative_time_age_secs("5 phút trước"), Some(300));
+        assert_eq!(parse_relative_time_age_secs("2m ago"), Some(120));
         assert_eq!(parse_relative_time_age_secs("38 phút"), Some(38 * 60));
         assert_eq!(parse_relative_time_age_secs("2 giờ"), Some(7_200));
         assert_eq!(parse_relative_time_age_secs("Hôm qua"), Some(86_400));
@@ -838,6 +900,8 @@ mod tests {
         assert_eq!(parse_relative_time_age_secs("2w"), Some(14 * 86_400));
         assert_eq!(parse_relative_time_age_secs("T4"), Some(3 * 86_400));
         assert_eq!(parse_relative_time_age_secs("18:38"), Some(1_800));
+        assert_eq!(parse_relative_time_age_secs("99:99"), None);
+        assert_eq!(parse_relative_time_age_secs("24:00"), None);
         assert_eq!(parse_relative_time_age_secs("12/11"), Some(14 * 86_400));
         assert_eq!(parse_relative_time_age_secs("unknown"), None);
     }
@@ -1291,5 +1355,158 @@ mod tests {
         let snap = agg.build_snapshot(ServiceId::Messenger, 1, 0);
         let titles: Vec<&str> = snap.threads.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["New Sender", "Existing"]);
+    }
+
+    #[test]
+    fn bumps_zalo_clock_label_top_thread_above_recent_messenger_on_new_message() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![raw("/messages/t/1", "Messenger 2m", "tin cũ 2p", "2 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                raw("z-1", "Zalo Clock", "tin sáng nay", "11:42", false),
+                raw("z-2", "Zalo Older", "hello", "10:15", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        let before = agg.build_snapshot(ServiceId::Messenger, 0, 0);
+        assert_eq!(before.threads[0].title, "Messenger 2m");
+
+        // Zalo #1 receives a new message (snippet changed, clock label still "11:42") -> must jump to #1.
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                raw("z-1", "Zalo Clock", "tin mới vừa gửi!", "11:42", true),
+                raw("z-2", "Zalo Older", "hello", "10:15", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 10_000,
+        );
+        let after_snippet = agg.build_snapshot(ServiceId::Messenger, 0, 1);
+        assert_eq!(after_snippet.threads[0].title, "Zalo Clock");
+        assert_eq!(after_snippet.threads[0].sort_ms, t0 + 10_000);
+
+        // Next routine unchanged poll must NOT revert Zalo Clock back to 30m ago!
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                raw("z-1", "Zalo Clock", "tin mới vừa gửi!", "11:42", true),
+                raw("z-2", "Zalo Older", "hello", "10:15", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 13_000,
+        );
+        let after_unchanged_poll = agg.build_snapshot(ServiceId::Messenger, 0, 1);
+        assert_eq!(after_unchanged_poll.threads[0].title, "Zalo Clock");
+        assert_eq!(after_unchanged_poll.threads[0].sort_ms, t0 + 10_000);
+
+        // Time-only change ("11:42" -> "11:45") on Zalo #1 also stamps a fresh live sort_ms.
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                raw("z-1", "Zalo Clock", "tin mới vừa gửi!", "11:45", true),
+                raw("z-2", "Zalo Older", "hello", "10:15", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0 + 20_000,
+        );
+        let after_time_change = agg.build_snapshot(ServiceId::Messenger, 0, 1);
+        assert_eq!(after_time_change.threads[0].title, "Zalo Clock");
+        assert_eq!(after_time_change.threads[0].sort_ms, t0 + 20_000);
+    }
+
+    #[test]
+    fn preserves_cached_threads_on_transient_empty_loading_snapshot_after_baseline() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![
+                raw("z-1", "Zalo A", "hello", "1 phút", true),
+                raw("z-2", "Zalo B", "world", "5 phút", false),
+            ],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        let before = agg.build_snapshot(ServiceId::Zalo, 0, 1);
+        assert_eq!(before.threads.len(), 2);
+        assert_eq!(before.zalo_status, ServiceFeedStatus::Ready);
+
+        // Transient empty Loading snapshot after baseline must NOT wipe cached threads.
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![],
+            ServiceFeedStatus::Loading,
+            t0 + 2_000,
+        );
+        let after_loading = agg.build_snapshot(ServiceId::Zalo, 0, 1);
+        assert_eq!(after_loading.threads.len(), 2);
+        assert_eq!(after_loading.threads[0].title, "Zalo A");
+        assert_eq!(after_loading.zalo_status, ServiceFeedStatus::Ready);
+
+        // Explicit Auth empty snapshot MUST still clear threads (e.g. logged out).
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![],
+            ServiceFeedStatus::Auth,
+            t0 + 4_000,
+        );
+        let after_auth = agg.build_snapshot(ServiceId::Zalo, 0, 0);
+        assert!(after_auth.threads.is_empty());
+        assert_eq!(after_auth.zalo_status, ServiceFeedStatus::Auth);
+
+        // Re-entering Loading while logging back in after Auth must update status to Loading (not stay stuck on Auth).
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![],
+            ServiceFeedStatus::Loading,
+            t0 + 6_000,
+        );
+        let after_relogin_loading = agg.build_snapshot(ServiceId::Zalo, 0, 0);
+        assert!(after_relogin_loading.threads.is_empty());
+        assert_eq!(after_relogin_loading.zalo_status, ServiceFeedStatus::Loading);
+    }
+
+    #[test]
+    fn does_not_bump_thread_when_relative_label_rolls_over_to_clock_without_new_message() {
+        let mut agg = UnifiedAggregator::new();
+        let t0 = 1_800_000_000_000u64;
+
+        agg.update_threads_at(
+            ServiceId::Messenger,
+            vec![raw("/messages/t/1", "Messenger 2m", "tin mới 2p", "2 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![raw("z-1", "Zalo Old", "tin cũ gần 1 tiếng", "59 phút", false)],
+            ServiceFeedStatus::Ready,
+            t0,
+        );
+
+        let before = agg.build_snapshot(ServiceId::Messenger, 0, 0);
+        assert_eq!(before.threads[0].title, "Messenger 2m");
+
+        // Zalo rolls "59 phút" -> "10:50" with identical snippet and unread=false -> must NOT jump above Messenger 2m!
+        agg.update_threads_at(
+            ServiceId::Zalo,
+            vec![raw("z-1", "Zalo Old", "tin cũ gần 1 tiếng", "10:50", false)],
+            ServiceFeedStatus::Ready,
+            t0 + 10_000,
+        );
+        let after = agg.build_snapshot(ServiceId::Messenger, 0, 0);
+        assert_eq!(after.threads[0].title, "Messenger 2m");
+        assert_eq!(after.threads[1].title, "Zalo Old");
     }
 }
