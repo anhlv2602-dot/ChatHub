@@ -144,57 +144,162 @@
     return '';
   }
 
+  const MSG_GENERIC_HEADER_RE = /^(?:messenger|chats?|đoạn\s+chat|messages?)$/i;
+
+  function findBestMessengerMainEl() {
+    if (patchedMainEl && patchedMainEl.isConnected) {
+      const pr = patchedMainEl.getBoundingClientRect();
+      if (pr.width >= 200 && pr.height >= 140) {
+        return patchedMainEl;
+      }
+    }
+    const candidates = document.querySelectorAll('div[role="main"], [role="main"], main');
+    let best = null;
+    let bestArea = 0;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const el = candidates[i];
+      if (!el || !el.isConnected) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 200 || r.height < 140) continue;
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = el;
+      }
+    }
+    return best || document.querySelector('div[role="main"]');
+  }
+
   function getActiveMessengerThreadMeta() {
-    const id = THREAD_PATH_RE.test(window.location.pathname)
+    let id = THREAD_PATH_RE.test(window.location.pathname)
       ? normalizeThreadPath(window.location.pathname)
       : '';
     let title = '';
 
     if (document.readyState !== 'loading' && isChatPath(window.location.pathname)) {
-      const mainEl =
-        (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
-        document.querySelector('div[role="main"]');
+      const mainEl = findBestMessengerMainEl();
       if (mainEl) {
         const mainRect = mainEl.getBoundingClientRect();
+        const bannerOffset =
+          typeof getKeptTopBannerOffset === 'function' ? getKeptTopBannerOffset() : 0;
+        const maxHeaderTop = Math.max(120, mainRect.top + 116, bannerOffset + 116);
+        const minHeaderTop = Math.max(-4, mainRect.top - 8);
         const headerCandidates = mainEl.querySelectorAll(
           'h1, h2, h3, [role="heading"], a[href]'
         );
-        const limit = Math.min(headerCandidates.length, 32);
+        const limit = Math.min(headerCandidates.length, 40);
         for (let i = 0; i < limit; i += 1) {
           const el = headerCandidates[i];
-          if (!el || el.closest('[role="complementary"]')) continue;
+          if (
+            !el ||
+            el.closest('[role="complementary"], [role="navigation"], [role="banner"], [role="alert"], [role="status"]')
+          ) {
+            continue;
+          }
+          const hrefAnchor = el.tagName === 'A' ? el : el.closest('a[href]');
+          if (hrefAnchor) {
+            const rawHref = hrefAnchor.getAttribute('href') || '';
+            if (/(?:secure_storage|encrypted_backups|messenger_e2ee)/i.test(rawHref)) {
+              continue;
+            }
+          }
           const rect = el.getBoundingClientRect();
           if (
             rect.width < 12 ||
             rect.height <= 0 ||
-            rect.height > 52 ||
-            rect.top < 0 ||
-            rect.top > 96 ||
-            rect.left > mainRect.left + mainRect.width * 0.68
+            rect.height > 56 ||
+            rect.top < minHeaderTop ||
+            rect.top > maxHeaderTop ||
+            rect.left > mainRect.left + mainRect.width * 0.72
           ) {
             continue;
           }
-          if (el.closest('button, [role="button"]') && rect.width <= 48 && rect.height <= 48) {
-            continue;
+          const btnEl = el.closest('button, [role="button"]');
+          if (btnEl) {
+            const btnRect = btnEl.getBoundingClientRect();
+            if (btnRect.width <= 48 && btnRect.height <= 48) {
+              continue;
+            }
+          }
+          if (!id && el.tagName === 'A') {
+            const linkPath = extractMessengerThreadPathFromValue(el.getAttribute('href') || '');
+            if (linkPath) {
+              id = linkPath;
+            }
           }
           const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-          if (txt && txt.length <= 100 && !MSG_NOISE_TEXT_RE.test(txt)) {
+          if (
+            txt &&
+            txt.length <= 100 &&
+            !MSG_NOISE_TEXT_RE.test(txt) &&
+            !MSG_GENERIC_HEADER_RE.test(txt)
+          ) {
             title = txt;
             break;
           }
         }
       }
 
-      if (!title && id) {
-        const links = queryMessengerThreadLinks();
-        const limit = Math.min(links.length, 25);
-        for (let i = 0; i < limit; i += 1) {
+      const links = queryMessengerThreadLinks();
+      const linkLimit = Math.min(links.length, 40);
+
+      // When URL is still `/messages/` (no `/t/...`) while Comet auto-renders the latest
+      // conversation inside `div[role="main"]`, resolve the canonical thread path from
+      // the active sidebar link or matching conversation title.
+      if (!id && linkLimit > 0) {
+        for (let i = 0; i < linkLimit; i += 1) {
+          const link = links[i];
+          const row = link.closest('[role="row"]');
+          const isCurrent =
+            link.getAttribute('aria-current') === 'page' ||
+            link.getAttribute('aria-selected') === 'true' ||
+            (row && row.getAttribute('aria-selected') === 'true');
+          if (!isCurrent) continue;
+          const p = extractMessengerThreadPathFromValue(link.getAttribute('href') || '');
+          if (p) {
+            id = p;
+            if (!title) {
+              const lt = readQuickLinkTitle(link);
+              if (lt && !MSG_GENERIC_HEADER_RE.test(lt)) title = lt;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!id && title && linkLimit > 0) {
+        const titleKey = normalizeMessengerTitleKey(title);
+        for (let i = 0; i < linkLimit; i += 1) {
+          const link = links[i];
+          const lt = normalizeMessengerTitleKey(readQuickLinkTitle(link));
+          if (lt && lt === titleKey) {
+            const p = extractMessengerThreadPathFromValue(link.getAttribute('href') || '');
+            if (p) {
+              id = p;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!id && title && mainEl) {
+        const normTitle = normalizeMessengerTitleKey(title);
+        if (normTitle) {
+          id = `title:${normTitle}`;
+        }
+      }
+
+      if (!title && id && THREAD_PATH_RE.test(id)) {
+        for (let i = 0; i < linkLimit; i += 1) {
           try {
             const p = normalizeThreadPath(
               new URL(links[i].getAttribute('href') || '', window.location.href).pathname
             );
             if (p === id) {
-              title = readQuickLinkTitle(links[i]);
+              const lt = readQuickLinkTitle(links[i]);
+              if (lt && !MSG_GENERIC_HEADER_RE.test(lt)) {
+                title = lt;
+              }
               break;
             }
           } catch {}
@@ -2756,7 +2861,9 @@
       if (!target) return false;
       // Structural changes outside message composer / virtualized message grid must trigger sync.
       const insideNoise =
-        target.closest('[contenteditable="true"], [role="textbox"], [role="grid"]') !== null;
+        target.closest(
+          '[contenteditable="true"], [role="textbox"], [role="grid"], #chathub-archive-hint-pill, #chathub-backfill-pill'
+        ) !== null;
       if (!insideNoise) {
         return false;
       }
@@ -3339,8 +3446,12 @@
     const existing = document.getElementById(MSG_DETACH_BTN_ID);
     if (!lbImg) {
       if (existing) existing.remove();
+      updateMessengerArchiveHintPill();
+      updateMessengerBackfillPill();
       return;
     }
+    updateMessengerArchiveHintPill();
+    updateMessengerBackfillPill();
     if (existing) return;
 
     const btn = document.createElement('button');
@@ -3413,7 +3524,10 @@
   document.addEventListener(
     'click',
     (event) => {
-      if (event.target instanceof Element && event.target.closest(`#${MSG_DETACH_BTN_ID}`)) {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(`#${MSG_DETACH_BTN_ID}, #chathub-archive-hint-pill, #chathub-backfill-pill`)
+      ) {
         return;
       }
 
@@ -4277,6 +4391,29 @@
       ) {
         threadListUnreadDirty = true;
       }
+      if (event.target instanceof Element && isChatPath(window.location.pathname)) {
+        const sendBtn = event.target.closest('button, [role="button"]');
+        if (sendBtn && !sendBtn.closest('#chathub-archive-hint-pill, #chathub-backfill-pill')) {
+          const mainEl = findBestMessengerMainEl();
+          if (mainEl && mainEl.contains(sendBtn) && !sendBtn.closest('[role="complementary"], [role="navigation"]')) {
+            const lbl = `${sendBtn.getAttribute('aria-label') || ''} ${sendBtn.getAttribute('title') || ''}`.trim();
+            const r = sendBtn.getBoundingClientRect();
+            const isSendCue =
+              /^(?:gửi|send|nhấn\s+enter\s+để\s+gửi|press\s+enter\s+to\s+send|gửi\s+lượt\s+thích|send\s+a\s+like)/i.test(
+                lbl
+              ) ||
+              (r.width > 0 &&
+                r.width <= 64 &&
+                r.height > 0 &&
+                r.height <= 64 &&
+                r.bottom >= window.innerHeight - 130 &&
+                r.left >= window.innerWidth * 0.4);
+            if (isSendCue) {
+              scheduleMessengerArchiveRetries([450, 1300]);
+            }
+          }
+        }
+      }
       if (unifiedModeActive) scheduleOverlayYieldCheck([25, 110, 260, 550]);
       scheduleMessengerLightboxDetachSync([80, 260, 560]);
     },
@@ -4553,14 +4690,19 @@
       scheduleSync(false, 120);
       scheduleCardFlatten(180, null, true);
       scheduleInfoPanelSync(160);
+      updateMessengerArchiveHintPill();
+      updateMessengerBackfillPill();
     },
     { passive: true }
   );
+  window.addEventListener('focus', () => {
+    if (isChatPath(window.location.pathname)) {
+      scheduleMessengerArchiveCapture(420);
+    }
+  });
   window.addEventListener('load', () => {
     syncAll(true);
-    const mainEl =
-      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
-      document.querySelector('div[role="main"]');
+    const mainEl = findBestMessengerMainEl();
     if (mainEl) {
       reportMessengerSidebarWidth(mainEl, true);
     }
@@ -4569,7 +4711,7 @@
     ensureMessengerThreadListObserver();
     scheduleUnreadSync(500);
     scheduleMessengerDomNotifyCheck(1200);
-    scheduleMessengerArchiveCapture(1300);
+    scheduleMessengerArchiveRetries([600, 1600, 3200, 5500], true);
     updateOnlineStatusUi();
   });
   window.addEventListener('online', updateOnlineStatusUi);
@@ -4664,6 +4806,7 @@
         ensureMessengerThreadListObserver();
         scheduleUnreadSync(500);
         scheduleMessengerDomNotifyCheck(1200);
+        scheduleMessengerArchiveRetries([600, 1600, 3200, 5500], true);
         updateOnlineStatusUi();
         attachBodyObserver();
       },
@@ -4676,6 +4819,7 @@
     ensureMessengerThreadListObserver();
     scheduleUnreadSync(500);
     scheduleMessengerDomNotifyCheck(1200);
+    scheduleMessengerArchiveRetries([600, 1600, 3200, 5500], true);
     updateOnlineStatusUi();
     attachBodyObserver();
   }
@@ -4697,15 +4841,30 @@
   const MSG_ARCHIVE_TIME_ONLY_RE = /^\d{1,2}:\d{2}(?:\s*(?:am|pm|sa|ch))?$/i;
   const MSG_ARCHIVE_STATUS_NOISE_RE =
     /^(?:đã\s+(?:gửi|nhận|xem)|đang\s+gửi|chưa\s+gửi|enter|bạn\s+đã\s+gửi|you\s+sent|sent|delivered|seen|sending|reply|trả\s+lời|chuyển\s+tiếp|forward|react|bày\s+tỏ\s+cảm\s+xúc|xem\s+thêm|more)$/i;
+  const MSG_ARCHIVE_SR_PREFIX_RE =
+    /^(?:bạn\s+đã\s+gửi(?:\s+\d+\s+(?:ảnh|hình\s+ảnh|tệp|video|file))?|you\s+sent(?:\s+\d+\s+(?:photos?|images?|attachments?|videos?|files?))?)$/i;
+  const MSG_ARCHIVE_ACTION_BTN_LABEL_RE =
+    /(?:trả\s*lời|reply|bày\s*tỏ\s*cảm\s*xúc|react|reaction|cảm\s*xúc|xem\s*thêm|more|chuyển\s*tiếp|forward|gỡ|thu\s*hồi|remove|delete|unsend|sao\s*chép|copy|ghim|pin|tải\s*xuống|download|chia\s*sẻ|share)/i;
   const MSG_E2EE_PIN_PROMPT_RE =
     /(?:nhập\s+mã\s*pin|enter\s+(?:your\s+)?pin|khôi\s*phục\s+(?:lịch\s*sử|tin\s*nhắn)|restore\s+(?:chat|message)\s+history|bộ\s*nhớ\s*an\s*toàn)/i;
+
+  const MSG_ARCHIVE_HINT_PILL_ID = 'chathub-archive-hint-pill';
+  const MSG_BACKFILL_PILL_ID = 'chathub-backfill-pill';
 
   let archiveMediaEnabled = true;
   let archiveExcludedKeys = new Set();
   const archiveSessionCache = new Map();
   const archiveBlobSentSet = new Set();
   let archiveCaptureTimer = null;
+  let archiveCaptureDueAt = 0;
+  let archiveRetryTimer = null;
+  let archiveRetryGen = 0;
   let archiveLastScrollTs = 0;
+  let lastReportedActiveThreadKey = '';
+  let lastReportedActiveThreadTitle = '';
+
+  let messengerThreadArchiveHint = null;
+  let lastDomStatsByThread = { threadId: '', visibleCount: 0, oldestMs: null };
 
   let backfillRunning = false;
   let backfillSessionToken = 0;
@@ -4741,27 +4900,489 @@
     }
   };
 
+  function isMessengerStandaloneDateText(raw) {
+    const txt = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 48) return false;
+    if (MSG_ARCHIVE_TIME_ONLY_RE.test(txt)) return true;
+    if (!MSG_ARCHIVE_DATE_LINE_RE.test(txt)) return false;
+    const stripped = txt
+      .replace(
+        /(?:hôm\s+nay|hôm\s+qua|today|yesterday|thứ\s+(?:hai|ba|tư|năm|sáu|bảy|[2-7])|th\s+[2-7]|chủ\s+nhật|t[2-7]|cn|lúc|at|tháng|thg|năm|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|am|pm|sa|ch)/gi,
+        ''
+      )
+      .replace(/[\d\/.:,\-\s·•]+/g, '');
+    return stripped.length === 0;
+  }
+
   function findMessengerMessageContainer() {
-    const mainEl =
-      (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
-      document.querySelector('div[role="main"]');
+    const mainEl = findBestMessengerMainEl();
     if (!mainEl || !mainEl.isConnected) return null;
 
-    const grids = mainEl.querySelectorAll('[role="grid"], [role="log"]');
+    const grids = mainEl.querySelectorAll(
+      '[role="grid"], [role="log"], [role="list"], [data-scope="messages_table"]'
+    );
     let best = null;
     let bestArea = 0;
     for (let i = 0; i < grids.length; i += 1) {
       const g = grids[i];
       if (g.closest('[role="complementary"], [role="navigation"]')) continue;
       const r = g.getBoundingClientRect();
-      if (r.width < 220 || r.height < 140) continue;
+      if (r.width < 200 || r.height < 120) continue;
       const area = r.width * r.height;
       if (area > bestArea) {
         bestArea = area;
         best = g;
       }
     }
-    return best || mainEl;
+    if (best) return best;
+    const scroller = findMessengerMessageScroller(mainEl);
+    return scroller || mainEl;
+  }
+
+  function collectMessengerMessageRows(container) {
+    if (!container) return [];
+    const dedupNested = (nodeList) => {
+      const out = [];
+      for (let i = 0; i < nodeList.length; i += 1) {
+        const el = nodeList[i];
+        if (!el || !el.isConnected) continue;
+        if (el.closest('[role="complementary"], [role="navigation"]')) continue;
+        let nested = false;
+        for (let k = out.length - 1; k >= Math.max(0, out.length - 10); k -= 1) {
+          if (out[k].contains(el)) {
+            nested = true;
+            break;
+          }
+        }
+        if (!nested) out.push(el);
+      }
+      return out;
+    };
+
+    const primary = dedupNested(container.querySelectorAll('[role="row"]'));
+    if (primary.length > 0) return primary;
+
+    const fallback = dedupNested(
+      container.querySelectorAll('[role="listitem"], [data-mid], [data-message-id], [id^="mid."]')
+    );
+    if (fallback.length > 0) return fallback;
+
+    let stack = container;
+    for (let depth = 0; depth < 5; depth += 1) {
+      const visibleKids = [];
+      for (let i = 0; i < stack.children.length; i += 1) {
+        const c = stack.children[i];
+        if (c.closest('[role="complementary"], [role="navigation"]')) continue;
+        const r = c.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) visibleKids.push(c);
+      }
+      if (visibleKids.length >= 2) {
+        return visibleKids;
+      }
+      if (visibleKids.length === 1) {
+        stack = visibleKids[0];
+      } else {
+        break;
+      }
+    }
+    return [];
+  }
+
+  function isMessengerActionButton(btnEl) {
+    if (!btnEl) return false;
+    if (btnEl.closest('[role="toolbar"]')) return true;
+    const lbl = `${btnEl.getAttribute('aria-label') || ''} ${btnEl.getAttribute('title') || ''}`.trim();
+    const r = btnEl.getBoundingClientRect();
+    const isSmall = r.width > 0 && r.width <= 96 && r.height > 0 && r.height <= 40;
+    if (lbl && MSG_ARCHIVE_ACTION_BTN_LABEL_RE.test(lbl) && isSmall) {
+      return true;
+    }
+    if (isSmall && btnEl.querySelector('svg')) {
+      return true;
+    }
+    return false;
+  }
+
+  function isVisuallyHiddenNode(el, stopAt) {
+    if (!el || !(el instanceof Element)) return true;
+    const stop = stopAt || document.body;
+    let cur = el;
+    for (let depth = 0; cur && depth < 5; depth += 1) {
+      const r = cur.getBoundingClientRect();
+      const cs = window.getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') {
+        return true;
+      }
+      if (
+        (cs.clip && cs.clip.startsWith('rect(0')) ||
+        (cs.clipPath && (cs.clipPath.includes('inset(50%') || cs.clipPath.includes('inset(100%')))
+      ) {
+        return true;
+      }
+      if (depth === 0 && (r.width <= 2 || r.height <= 2)) {
+        return true;
+      }
+      if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') {
+        return true;
+      }
+      if (cur === stop || cur === document.body) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function extractMessengerRowText(row, currentDateHeader, currentTimeLabel, senderHint, senderEl) {
+    const textParts = [];
+    const keptNodes = [];
+    let bubbleRect = null;
+
+    // Tier 1: semantic directional & Lexical text nodes
+    const candidates = row.querySelectorAll(
+      '[dir="auto"], [dir="ltr"], [dir="rtl"], [data-lexical-text="true"]'
+    );
+    for (let j = 0; j < candidates.length; j += 1) {
+      const node = candidates[j];
+      if (!node || !node.isConnected) continue;
+      if (senderEl && (node === senderEl || senderEl.contains(node))) continue;
+      if (node.closest('svg, time, [role="toolbar"], [role="complementary"], [role="navigation"]')) {
+        continue;
+      }
+      if (keptNodes.some((k) => k.contains(node))) continue;
+      const btnEl = node.closest('button, [role="button"], [role="toolbar"]');
+      if (btnEl && row.contains(btnEl) && isMessengerActionButton(btnEl)) {
+        continue;
+      }
+      if (isVisuallyHiddenNode(node, row)) continue;
+      const headingEl = node.closest('h4, h5, [role="heading"]');
+      const txt = (node.innerText || node.textContent || '').trim();
+      if (!txt || MSG_ARCHIVE_STATUS_NOISE_RE.test(txt) || MSG_ARCHIVE_SR_PREFIX_RE.test(txt)) {
+        continue;
+      }
+      if (txt === currentDateHeader || txt === currentTimeLabel) continue;
+      if (headingEl && (isMessengerStandaloneDateText(txt) || (senderHint && txt === senderHint))) {
+        continue;
+      }
+      keptNodes.push(node);
+      if (!bubbleRect) {
+        bubbleRect = node.getBoundingClientRect();
+      }
+      if (textParts.length === 0 || textParts[textParts.length - 1] !== txt) {
+        textParts.push(txt);
+      }
+    }
+
+    // Tier 2: TreeWalker fallback for text not wrapped in [dir="auto"]/Lexical spans
+    if (textParts.length === 0) {
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      let tNode = walker.nextNode();
+      let visited = 0;
+      while (tNode && visited < 120) {
+        visited += 1;
+        const parent = tNode.parentElement;
+        if (
+          parent &&
+          !(senderEl && (parent === senderEl || senderEl.contains(parent))) &&
+          !parent.closest(
+            'svg, time, script, style, [role="toolbar"], [role="complementary"], [role="navigation"]'
+          )
+        ) {
+          const btnEl = parent.closest('button, [role="button"], [role="toolbar"]');
+          const skipBtn = Boolean(btnEl && row.contains(btnEl) && isMessengerActionButton(btnEl));
+          if (!skipBtn && !isVisuallyHiddenNode(parent, row)) {
+            const headingEl = parent.closest('h4, h5, [role="heading"]');
+            const txt = (tNode.nodeValue || '').replace(/\s+/g, ' ').trim();
+            const isDateOrSenderHeading =
+              headingEl && (isMessengerStandaloneDateText(txt) || (senderHint && txt === senderHint));
+            if (
+              txt &&
+              !isDateOrSenderHeading &&
+              !MSG_ARCHIVE_STATUS_NOISE_RE.test(txt) &&
+              !MSG_ARCHIVE_SR_PREFIX_RE.test(txt) &&
+              !MSG_ARCHIVE_TIME_ONLY_RE.test(txt) &&
+              txt !== currentDateHeader &&
+              txt !== currentTimeLabel
+            ) {
+              if (!bubbleRect) {
+                bubbleRect = parent.getBoundingClientRect();
+              }
+              if (textParts.length === 0 || textParts[textParts.length - 1] !== txt) {
+                textParts.push(txt);
+              }
+            }
+          }
+        }
+        tNode = walker.nextNode();
+      }
+    }
+
+    // Tier 3: emoji-only bubble (<img alt="👍"> <= 28x28)
+    if (textParts.length === 0) {
+      const imgs = row.querySelectorAll('img[alt]');
+      const emojiChars = [];
+      for (let i = 0; i < imgs.length; i += 1) {
+        const img = imgs[i];
+        if (img.closest('[role="toolbar"], [role="complementary"], [role="navigation"]')) continue;
+        const btnEl = img.closest('button, [role="button"]');
+        if (btnEl && row.contains(btnEl) && isMessengerActionButton(btnEl)) continue;
+        const r = img.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.width > 28 || r.height > 28) continue;
+        const alt = (img.getAttribute('alt') || '').trim();
+        if (alt && alt.length <= 8 && !MSG_ARCHIVE_STATUS_NOISE_RE.test(alt)) {
+          emojiChars.push(alt);
+          if (!bubbleRect) bubbleRect = r;
+        }
+      }
+      if (emojiChars.length > 0) {
+        textParts.push(emojiChars.join(''));
+      }
+    }
+
+    return { body: textParts.join('\n').trim(), bubbleRect };
+  }
+
+  function applyMessengerDateHeader(rawText, state) {
+    const txt = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!isMessengerStandaloneDateText(txt)) return false;
+    if (MSG_ARCHIVE_TIME_ONLY_RE.test(txt)) {
+      state.currentTimeLabel = txt;
+    } else {
+      if (state.currentDateHeader !== txt) {
+        state.currentDateHeader = txt;
+        state.currentTimeLabel = '';
+      }
+      const rough = parseRoughDateHeaderMs(txt);
+      if (rough !== null && (state.oldestDateMs === null || rough < state.oldestDateMs)) {
+        state.oldestDateMs = rough;
+      }
+    }
+    return true;
+  }
+
+  function reportMessengerActiveThreadIfChanged(force) {
+    if (!isChatPath(window.location.pathname)) {
+      if (lastReportedActiveThreadKey) {
+        lastReportedActiveThreadKey = '';
+        lastReportedActiveThreadTitle = '';
+        messengerThreadArchiveHint = null;
+        hideMessengerArchiveHintPill();
+      }
+      return;
+    }
+    const meta = getActiveMessengerThreadMeta();
+    const id = meta.id || '';
+    const title = meta.title || '';
+    if (!id) return;
+    if (
+      force ||
+      id !== lastReportedActiveThreadKey ||
+      (title && title !== lastReportedActiveThreadTitle)
+    ) {
+      const idChanged = id !== lastReportedActiveThreadKey;
+      lastReportedActiveThreadKey = id;
+      lastReportedActiveThreadTitle = title;
+      if (idChanged) {
+        messengerThreadArchiveHint = null;
+        hideMessengerArchiveHintPill();
+      }
+      sendIpc({
+        action: 'active_thread_changed',
+        thread_id: id,
+        thread_title: title,
+      });
+    }
+  }
+
+  function hideMessengerArchiveHintPill() {
+    const el = document.getElementById(MSG_ARCHIVE_HINT_PILL_ID);
+    if (el) el.style.display = 'none';
+  }
+
+  function updateMessengerArchiveHintPill() {
+    if (!isChatPath(window.location.pathname) || backfillRunning || hasMessengerFullscreenOverlay()) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+    const hint = messengerThreadArchiveHint;
+    if (!hint || !hint.threadId || !(hint.totalCount > 0)) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+    const meta = getActiveMessengerThreadMeta();
+    if (!meta.id || normalizeThreadPath(meta.id) !== normalizeThreadPath(hint.threadId)) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+    const container = findMessengerMessageContainer();
+    const scroller = findMessengerMessageScroller(container);
+    if (!scroller || scroller.scrollTop > 48) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+    const domSame = lastDomStatsByThread.threadId === meta.id;
+    const visibleCount = domSame ? lastDomStatsByThread.visibleCount : 0;
+    const domOldestMs = domSame ? lastDomStatsByThread.oldestMs : null;
+    const hasOlderOnDisk =
+      hint.totalCount > visibleCount ||
+      (typeof hint.oldestMs === 'number' &&
+        typeof domOldestMs === 'number' &&
+        hint.oldestMs < domOldestMs - 60000);
+    if (!hasOlderOnDisk) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+
+    const sRect = scroller.getBoundingClientRect();
+    if (sRect.width < 200 || sRect.height < 120) {
+      hideMessengerArchiveHintPill();
+      return;
+    }
+
+    let pill = document.getElementById(MSG_ARCHIVE_HINT_PILL_ID);
+    if (!pill) {
+      pill = document.createElement('button');
+      pill.id = MSG_ARCHIVE_HINT_PILL_ID;
+      pill.type = 'button';
+      pill.addEventListener(
+        'click',
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          const curMeta = getActiveMessengerThreadMeta();
+          sendIpc({
+            action: 'open_inline_archive',
+            thread_id: curMeta.id || hint.threadId,
+            thread_title: curMeta.title || '',
+          });
+        },
+        true
+      );
+      (document.documentElement || document.body).appendChild(pill);
+    }
+
+    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const extra = Math.max(0, hint.totalCount - visibleCount);
+    pill.textContent =
+      extra > 0
+        ? `↑ Xem thêm ${extra} tin cũ đã lưu trên máy`
+        : `↑ Xem ${hint.totalCount} tin đã lưu trên máy`;
+    pill.title = 'Mở lịch sử tin nhắn đã lưu cục bộ (⌘⇧H)';
+    pill.style.cssText = [
+      'position:fixed',
+      `left:${Math.round(sRect.left + sRect.width / 2)}px`,
+      `top:${Math.round(Math.max(8, sRect.top + 8))}px`,
+      'transform:translateX(-50%)',
+      'z-index:2147483640',
+      'display:inline-flex',
+      'align-items:center',
+      'justify-content:center',
+      'height:30px',
+      'padding:0 13px',
+      'border-radius:999px',
+      `border:1px solid ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)'}`,
+      `background:${dark ? 'rgba(30,33,40,0.88)' : 'rgba(255,255,255,0.92)'}`,
+      `color:${dark ? '#7cb7ff' : '#0068ff'}`,
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif',
+      'font-size:12px',
+      'font-weight:550',
+      'line-height:1',
+      'cursor:pointer',
+      'white-space:nowrap',
+      'backdrop-filter:blur(12px)',
+      '-webkit-backdrop-filter:blur(12px)',
+      `box-shadow:${dark ? '0 3px 12px rgba(0,0,0,0.42)' : '0 2px 10px rgba(15,23,42,0.12)'}`,
+      'user-select:none',
+      '-webkit-user-select:none',
+    ].join(';');
+  }
+
+  window.__chathubSetThreadArchiveHint = (hint) => {
+    if (!hint || typeof hint !== 'object') {
+      messengerThreadArchiveHint = null;
+      hideMessengerArchiveHintPill();
+      return;
+    }
+    messengerThreadArchiveHint = {
+      threadId: typeof hint.threadId === 'string' ? normalizeThreadPath(hint.threadId) : '',
+      totalCount: Number(hint.totalCount) || 0,
+      oldestMs: typeof hint.oldestMs === 'number' ? hint.oldestMs : null,
+    };
+    updateMessengerArchiveHintPill();
+  };
+
+  function updateMessengerBackfillPill() {
+    let pill = document.getElementById(MSG_BACKFILL_PILL_ID);
+    if (!backfillRunning) {
+      if (pill) pill.remove();
+      return;
+    }
+    if (hasMessengerFullscreenOverlay()) {
+      if (pill) pill.style.display = 'none';
+      return;
+    }
+    const container = findMessengerMessageContainer();
+    const scroller = findMessengerMessageScroller(container);
+    const sRect = scroller ? scroller.getBoundingClientRect() : null;
+    const topPx = sRect ? Math.round(Math.max(10, sRect.top + 10)) : 56;
+    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = MSG_BACKFILL_PILL_ID;
+      const label = document.createElement('span');
+      label.dataset.role = 'label';
+      const sep = document.createElement('span');
+      sep.textContent = '·';
+      sep.style.opacity = '0.5';
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.textContent = 'Dừng';
+      stopBtn.style.cssText =
+        'border:none;background:transparent;color:inherit;font:inherit;font-weight:650;cursor:pointer;padding:0 2px;text-decoration:underline;';
+      stopBtn.addEventListener(
+        'click',
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          stopMessengerBackfill('stopped');
+        },
+        true
+      );
+      pill.appendChild(label);
+      pill.appendChild(sep);
+      pill.appendChild(stopBtn);
+      (document.documentElement || document.body).appendChild(pill);
+    }
+
+    const labelEl = pill.querySelector('[data-role="label"]');
+    if (labelEl) {
+      labelEl.textContent = `Đang kéo tin cũ: +${backfillAdded} tin`;
+    }
+    pill.style.cssText = [
+      'position:fixed',
+      `top:${topPx}px`,
+      'right:16px',
+      'z-index:2147483641',
+      'display:inline-flex',
+      'align-items:center',
+      'gap:6px',
+      'height:30px',
+      'padding:0 12px',
+      'border-radius:999px',
+      `border:1px solid ${dark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.14)'}`,
+      `background:${dark ? 'rgba(26,30,38,0.92)' : 'rgba(255,255,255,0.94)'}`,
+      `color:${dark ? '#f2f4f8' : '#17191e'}`,
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif',
+      'font-size:12px',
+      'font-weight:500',
+      'line-height:1',
+      'backdrop-filter:blur(12px)',
+      '-webkit-backdrop-filter:blur(12px)',
+      `box-shadow:${dark ? '0 3px 12px rgba(0,0,0,0.45)' : '0 2px 10px rgba(15,23,42,0.14)'}`,
+      'user-select:none',
+      '-webkit-user-select:none',
+    ].join(';');
   }
 
   function findMessengerMessageScroller(container) {
@@ -4950,35 +5571,67 @@
 
   function captureMessengerVisibleMessages(isBackfill) {
     if (!isChatPath(window.location.pathname)) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
     const meta = getActiveMessengerThreadMeta();
+    if (meta.id) {
+      reportMessengerActiveThreadIfChanged(false);
+    }
     if (!meta.id || archiveExcludedKeys.has(meta.id)) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
     const container = findMessengerMessageContainer();
     if (!container) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
 
     const gridRect = container.getBoundingClientRect();
     const gridMidX = gridRect.left + gridRect.width * 0.5;
-    const rows = container.querySelectorAll('[role="row"]');
+    const rows = collectMessengerMessageRows(container);
     if (rows.length === 0) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
 
-    let currentDateHeader = '';
-    let currentTimeLabel = '';
+    const dateState = {
+      currentDateHeader: '',
+      currentTimeLabel: '',
+      oldestDateMs: null,
+    };
     let lastIncomingSender = meta.title || 'Messenger';
-    let oldestDateMs = null;
     let oldestSig = '';
     let blobsScheduled = 0;
+    let cachedCount = 0;
+    let extractedMessagesCount = 0;
     const bucketCounts = new Map();
     const batch = [];
 
-    const limit = Math.min(rows.length, 260);
-    for (let i = 0; i < limit; i += 1) {
+    const maxSlice = 260;
+    let startIdx = 0;
+    let endIdx = rows.length;
+    if (rows.length > maxSlice) {
+      if (isBackfill) {
+        startIdx = 0;
+        endIdx = maxSlice;
+      } else {
+        startIdx = rows.length - maxSlice;
+        endIdx = rows.length;
+        // Seed currentDateHeader/currentTimeLabel from up to 20 rows preceding the tail slice.
+        const seedFrom = Math.max(0, startIdx - 20);
+        for (let s = seedFrom; s < startIdx; s += 1) {
+          const seedRow = rows[s];
+          if (!seedRow || seedRow.closest('[role="complementary"], [role="navigation"]')) continue;
+          const sTxt = (seedRow.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!applyMessengerDateHeader(sTxt, dateState)) {
+            const seedHeadings = seedRow.querySelectorAll('h4, h5, [role="heading"], time');
+            for (let h = 0; h < seedHeadings.length; h += 1) {
+              applyMessengerDateHeader(seedHeadings[h].textContent || '', dateState);
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = startIdx; i < endIdx; i += 1) {
       const row = rows[i];
       if (!row || row.closest('[role="complementary"], [role="navigation"]')) continue;
       const rRect = row.getBoundingClientRect();
@@ -4986,79 +5639,78 @@
 
       // Check standalone date/time header rows
       const rowText = (row.textContent || '').replace(/\s+/g, ' ').trim();
-      const autoNodes = row.querySelectorAll('[dir="auto"]');
       const hasMediaImg = Boolean(row.querySelector('img'));
 
-      if (
-        rowText &&
-        rowText.length <= 48 &&
-        autoNodes.length === 0 &&
-        !hasMediaImg &&
-        MSG_ARCHIVE_DATE_LINE_RE.test(rowText)
-      ) {
-        if (MSG_ARCHIVE_TIME_ONLY_RE.test(rowText)) {
-          currentTimeLabel = rowText;
-        } else {
-          if (currentDateHeader !== rowText) {
-            currentDateHeader = rowText;
-            currentTimeLabel = '';
-          }
-          const rough = parseRoughDateHeaderMs(rowText);
-          if (rough !== null && (oldestDateMs === null || rough < oldestDateMs)) {
-            oldestDateMs = rough;
-          }
-        }
+      if (rowText && !hasMediaImg && applyMessengerDateHeader(rowText, dateState)) {
         continue;
       }
 
       // Some Messenger rows embed a date header heading above a bubble inside the same row
       const headings = row.querySelectorAll('h4, h5, [role="heading"], time');
       for (let h = 0; h < headings.length; h += 1) {
-        const hTxt = (headings[h].textContent || '').replace(/\s+/g, ' ').trim();
-        if (!hTxt || hTxt.length > 48) continue;
-        if (MSG_ARCHIVE_DATE_LINE_RE.test(hTxt)) {
-          if (MSG_ARCHIVE_TIME_ONLY_RE.test(hTxt)) {
-            currentTimeLabel = hTxt;
-          } else {
-            if (currentDateHeader !== hTxt) {
-              currentDateHeader = hTxt;
-              currentTimeLabel = '';
-            }
-            const rough = parseRoughDateHeaderMs(hTxt);
-            if (rough !== null && (oldestDateMs === null || rough < oldestDateMs)) {
-              oldestDateMs = rough;
+        applyMessengerDateHeader(headings[h].textContent || '', dateState);
+      }
+
+      // Peek sender element before text extraction so sender labels aren't merged into body
+      let rowSenderEl = null;
+      let rowSenderHint = '';
+      const senderHeading = row.querySelector('h5');
+      if (senderHeading) {
+        const sTxt = (senderHeading.textContent || '').replace(/\s+/g, ' ').trim();
+        if (
+          sTxt &&
+          sTxt.length <= 64 &&
+          !isMessengerStandaloneDateText(sTxt) &&
+          !MSG_ARCHIVE_STATUS_NOISE_RE.test(sTxt) &&
+          !MSG_ARCHIVE_SR_PREFIX_RE.test(sTxt)
+        ) {
+          rowSenderEl = senderHeading;
+          rowSenderHint = sTxt;
+        }
+      }
+      if (!rowSenderEl) {
+        const tableSenderEl = row.querySelector('[data-scope="messages_table"] span[dir="auto"]');
+        if (tableSenderEl) {
+          const allDirs = row.querySelectorAll('[dir="auto"], [dir="ltr"], [dir="rtl"]');
+          if (allDirs.length >= 2) {
+            const firstR = tableSenderEl.getBoundingClientRect();
+            const secondEl = allDirs[0] === tableSenderEl ? allDirs[1] : allDirs[0];
+            const secondR = secondEl ? secondEl.getBoundingClientRect() : null;
+            const sTxt = (tableSenderEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (
+              sTxt &&
+              sTxt.length <= 64 &&
+              firstR.height > 0 &&
+              firstR.height <= 24 &&
+              secondR &&
+              firstR.bottom <= secondR.top + 3 &&
+              !isMessengerStandaloneDateText(sTxt) &&
+              !MSG_ARCHIVE_STATUS_NOISE_RE.test(sTxt) &&
+              !MSG_ARCHIVE_SR_PREFIX_RE.test(sTxt)
+            ) {
+              rowSenderEl = tableSenderEl;
+              rowSenderHint = sTxt;
             }
           }
         }
       }
 
-      // Extract message text from [dir="auto"] nodes
-      const textParts = [];
-      let bubbleRect = null;
-      for (let j = 0; j < autoNodes.length; j += 1) {
-        const node = autoNodes[j];
-        if (node.closest('button, [role="button"], [role="toolbar"]')) {
-          const btnRect = node.getBoundingClientRect();
-          if (btnRect.width <= 90 && btnRect.height <= 40) continue;
-        }
-        const txt = (node.innerText || node.textContent || '').trim();
-        if (!txt || MSG_ARCHIVE_STATUS_NOISE_RE.test(txt)) continue;
-        if (txt === currentDateHeader || txt === currentTimeLabel) continue;
-        if (!bubbleRect) {
-          bubbleRect = node.getBoundingClientRect();
-        }
-        if (textParts.length === 0 || textParts[textParts.length - 1] !== txt) {
-          textParts.push(txt);
-        }
-      }
-
-      let body = textParts.join('\n').trim();
+      const extracted = extractMessengerRowText(
+        row,
+        dateState.currentDateHeader,
+        dateState.currentTimeLabel,
+        rowSenderHint,
+        rowSenderEl
+      );
+      let body = extracted.body;
+      const bubbleRect = extracted.bubbleRect;
       if (body.length > ARCHIVE_MAX_BODY_CHARS) {
         body = body.slice(0, ARCHIVE_MAX_BODY_CHARS);
       }
 
       const mediaFound = extractMessengerRowImage(row, container);
       if (!body && !mediaFound) continue;
+      extractedMessagesCount += 1;
 
       const isRecalled = MSG_ARCHIVE_RECALLED_RE.test(body);
 
@@ -5075,18 +5727,23 @@
 
       let sender = isOutgoing ? 'Bạn' : lastIncomingSender;
       if (!isOutgoing) {
-        const senderEl = row.querySelector('h5, [data-scope="messages_table"] span[dir="auto"]');
-        if (senderEl) {
-          const sTxt = (senderEl.textContent || '').replace(/\s+/g, ' ').trim();
-          if (
-            sTxt &&
-            sTxt.length <= 64 &&
-            sTxt !== body &&
-            !MSG_ARCHIVE_DATE_LINE_RE.test(sTxt) &&
-            !MSG_ARCHIVE_STATUS_NOISE_RE.test(sTxt)
-          ) {
-            sender = sTxt;
-            lastIncomingSender = sTxt;
+        if (rowSenderHint && rowSenderHint !== body) {
+          sender = rowSenderHint;
+          lastIncomingSender = rowSenderHint;
+        } else {
+          const senderEl = row.querySelector('[data-scope="messages_table"] span[dir="auto"]');
+          if (senderEl) {
+            const sTxt = (senderEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (
+              sTxt &&
+              sTxt.length <= 64 &&
+              sTxt !== body &&
+              !isMessengerStandaloneDateText(sTxt) &&
+              !MSG_ARCHIVE_STATUS_NOISE_RE.test(sTxt)
+            ) {
+              sender = sTxt;
+              lastIncomingSender = sTxt;
+            }
           }
         }
       }
@@ -5094,11 +5751,13 @@
       const midEl = row.querySelector('[data-mid], [data-message-id], [id^="mid."]');
       const platformMsgId =
         row.getAttribute('data-mid') ||
+        row.getAttribute('data-message-id') ||
+        (row.id && row.id.startsWith('mid.') ? row.id : '') ||
         (midEl && (midEl.getAttribute('data-mid') || midEl.getAttribute('data-message-id') || midEl.id)) ||
         undefined;
 
       const mediaKey = mediaFound ? mediaFound.value.split('?')[0] : '';
-      const bucketKey = `${currentDateHeader}|${currentTimeLabel}|${sender}|${body.slice(0, 80)}|${mediaKey}`;
+      const bucketKey = `${dateState.currentDateHeader}|${dateState.currentTimeLabel}|${sender}|${body.slice(0, 80)}|${mediaKey}`;
       const bucketSeq = bucketCounts.get(bucketKey) || 0;
       bucketCounts.set(bucketKey, bucketSeq + 1);
 
@@ -5111,6 +5770,7 @@
         oldestSig = sessionKey;
       }
       if (archiveSessionCache.get(sessionKey) === stateSig) {
+        cachedCount += 1;
         continue;
       }
       const deferredBlob = Boolean(mediaFound && mediaFound.kind === 'blob' && blobsScheduled >= 3);
@@ -5123,8 +5783,8 @@
         sender,
         is_outgoing: isOutgoing,
         body,
-        raw_date_header: currentDateHeader || undefined,
-        raw_time_label: currentTimeLabel || undefined,
+        raw_date_header: dateState.currentDateHeader || undefined,
+        raw_time_label: dateState.currentTimeLabel || undefined,
         bucket_seq: bucketSeq,
         media_url: mediaFound && mediaFound.kind === 'url' ? mediaFound.value : undefined,
         is_recalled: isRecalled,
@@ -5140,6 +5800,12 @@
 
       batch.push(msgObj);
     }
+
+    lastDomStatsByThread = {
+      threadId: meta.id,
+      visibleCount: extractedMessagesCount,
+      oldestMs: dateState.oldestDateMs,
+    };
 
     if (batch.length > 0) {
       const capturedAt = Date.now();
@@ -5157,16 +5823,91 @@
       }
     }
 
-    return { sent: batch.length, totalRows: rows.length, oldestDateMs, oldestSig };
+    updateMessengerArchiveHintPill();
+
+    return {
+      sent: batch.length,
+      cachedCount,
+      totalRows: rows.length,
+      oldestDateMs: dateState.oldestDateMs,
+      oldestSig,
+    };
   }
 
   function scheduleMessengerArchiveCapture(delayMs) {
-    if (archiveCaptureTimer) return;
+    const wait = Math.max(0, Number(delayMs) || 450);
+    const dueAt = performance.now() + wait;
+    if (archiveCaptureTimer) {
+      if (dueAt >= archiveCaptureDueAt) {
+        return;
+      }
+      clearTimeout(archiveCaptureTimer);
+      archiveCaptureTimer = null;
+    }
+    archiveCaptureDueAt = dueAt;
     archiveCaptureTimer = setTimeout(() => {
       archiveCaptureTimer = null;
+      archiveCaptureDueAt = 0;
       captureMessengerVisibleMessages(false);
-    }, delayMs || 450);
+    }, wait);
   }
+
+  function scheduleMessengerArchiveRetries(offsetsMs, isStartup) {
+    if (archiveRetryTimer) {
+      clearTimeout(archiveRetryTimer);
+      archiveRetryTimer = null;
+    }
+    const list = Array.isArray(offsetsMs) ? offsetsMs : [600, 1600, 3200, 5500];
+    if (list.length === 0) return;
+    archiveRetryGen += 1;
+    const gen = archiveRetryGen;
+    let idx = 0;
+    let prevOffset = 0;
+
+    const runNext = () => {
+      if (gen !== archiveRetryGen || idx >= list.length) return;
+      const stepIdx = idx;
+      const targetOffset = Math.max(prevOffset, Number(list[idx]) || 0);
+      const stepDelay = Math.max(0, targetOffset - prevOffset);
+      prevOffset = targetOffset;
+      idx += 1;
+      archiveRetryTimer = setTimeout(() => {
+        archiveRetryTimer = null;
+        if (gen !== archiveRetryGen) return;
+
+        // On the very first startup tick, defer if the sidebar hasn't mounted thread links yet
+        // and we only have a fallback `title:*` key so the next tick resolves the canonical path.
+        if (isStartup && stepIdx === 0) {
+          const meta = getActiveMessengerThreadMeta();
+          if (meta.id && meta.id.startsWith('title:') && queryMessengerThreadLinks().length === 0) {
+            runNext();
+            return;
+          }
+        }
+
+        const res = captureMessengerVisibleMessages(false);
+        reportMessengerActiveThreadIfChanged(false);
+        // Never early-exit on the first 2 startup checkpoints so late-hydrated E2EE bubbles are caught.
+        const canEarlyExit = !isStartup || stepIdx >= 2;
+        if (canEarlyExit && res.totalRows > 0 && (res.sent > 0 || res.cachedCount > 0)) {
+          return;
+        }
+        runNext();
+      }, stepDelay);
+    };
+    runNext();
+  }
+
+  window.__chathubFlushArchiveCapture = () => {
+    if (archiveCaptureTimer) {
+      clearTimeout(archiveCaptureTimer);
+      archiveCaptureTimer = null;
+      archiveCaptureDueAt = 0;
+    }
+    const res = captureMessengerVisibleMessages(false);
+    reportMessengerActiveThreadIfChanged(true);
+    return res;
+  };
 
   function onMessengerArchiveThreadChange() {
     if (backfillRunning) {
@@ -5175,7 +5916,8 @@
         stopMessengerBackfill('thread_changed');
       }
     }
-    scheduleMessengerArchiveCapture(600);
+    reportMessengerActiveThreadIfChanged(true);
+    scheduleMessengerArchiveRetries([350, 1100, 2400]);
   }
 
   document.addEventListener(
@@ -5184,11 +5926,10 @@
       if (!isChatPath(window.location.pathname)) return;
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const mainEl =
-        (patchedMainEl && patchedMainEl.isConnected && patchedMainEl) ||
-        document.querySelector('div[role="main"]');
+      const mainEl = findBestMessengerMainEl();
       if (!mainEl || !mainEl.contains(target)) return;
       if (target.closest('[role="complementary"], [role="navigation"]')) return;
+      updateMessengerArchiveHintPill();
       const now = performance.now();
       if (now - archiveLastScrollTs < ARCHIVE_SCROLL_THROTTLE_MS) return;
       archiveLastScrollTs = now;
@@ -5205,6 +5946,8 @@
       clearTimeout(backfillTimer);
       backfillTimer = null;
     }
+    updateMessengerBackfillPill();
+    updateMessengerArchiveHintPill();
     if (wasRunning) {
       sendIpc({
         action: 'archive_backfill_status',
@@ -5261,6 +6004,8 @@
     backfillLastScrollHeight = scroller.scrollHeight;
     backfillLastOldestSig = '';
     backfillStepCount = 0;
+    hideMessengerArchiveHintPill();
+    updateMessengerBackfillPill();
 
     const nowMs = Date.now();
     if (scope === '3m') {
@@ -5294,6 +6039,7 @@
       backfillScanned += 1;
       backfillAdded += res.sent;
       backfillStepCount += 1;
+      updateMessengerBackfillPill();
 
       if (backfillCutoffMs > 0 && res.oldestDateMs !== null && res.oldestDateMs <= backfillCutoffMs) {
         stopMessengerBackfill('reached_cutoff');

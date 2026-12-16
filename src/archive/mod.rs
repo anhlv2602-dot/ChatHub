@@ -16,7 +16,8 @@ use wry::http::{Response, StatusCode};
 
 use crate::archive::db::{
     ArchiveDb, ArchiveSettings, ArchiveStats, BlacklistEntry, IncomingArchiveBatch,
-    PendingMediaJob, SearchQuery, SearchResultsPage, ThreadMessagesPage, ThreadSummary,
+    PendingMediaJob, SearchQuery, SearchResultsPage, ThreadArchiveHint, ThreadMessagesPage,
+    ThreadSummary,
 };
 use crate::archive::export::{export_archive_to_file, ExportFormat, ExportReport, ExportScope};
 use crate::archive::import_fb::{import_facebook_paths, ImportFbProgress, ImportFbReport};
@@ -252,7 +253,24 @@ pub enum ArchiveCommand {
         before_id: Option<i64>,
         around_id: Option<i64>,
     },
+    GetThreadArchiveHint {
+        service: ServiceId,
+        thread_key: String,
+        thread_title: Option<String>,
+    },
+    ResolveAndQueryMessages {
+        request_id: u64,
+        service: ServiceId,
+        thread_key: String,
+        thread_title: Option<String>,
+        limit: usize,
+        around_id: Option<i64>,
+    },
     Search {
+        request_id: u64,
+        query: SearchQuery,
+    },
+    SearchUnified {
         request_id: u64,
         query: SearchQuery,
     },
@@ -280,6 +298,13 @@ pub enum ArchiveCommand {
         format: ExportFormat,
         dest_path: PathBuf,
     },
+    ExportThreadByKey {
+        service: ServiceId,
+        thread_key: String,
+        thread_title: Option<String>,
+        format: ExportFormat,
+        dest_path: PathBuf,
+    },
     RequestServiceConfigs,
     LoadPendingMedia {
         limit: usize,
@@ -300,9 +325,11 @@ pub enum ArchiveEvent {
     PendingMediaLoaded(Vec<PendingMediaJob>),
     ServiceArchiveConfig {
         media_enabled: bool,
+        media_max_bytes: u64,
         messenger_excluded: Vec<String>,
         zalo_excluded: Vec<String>,
     },
+    ThreadArchiveHint(ThreadArchiveHint),
     ThreadsLoaded {
         request_id: u64,
         threads: Vec<ThreadSummary>,
@@ -311,8 +338,19 @@ pub enum ArchiveEvent {
         request_id: u64,
         page: ThreadMessagesPage,
     },
+    ResolvedThreadNotFound {
+        request_id: u64,
+        service: ServiceId,
+        thread_key: String,
+        title: String,
+    },
     SearchResults {
         request_id: u64,
+        page: SearchResultsPage,
+    },
+    UnifiedSearchResults {
+        request_id: u64,
+        query: String,
         page: SearchResultsPage,
     },
     StatsLoaded(ArchiveStats),
@@ -452,9 +490,25 @@ where
     let media_enabled = settings.media_save_enabled && settings.media_max_bytes > 0;
     on_event(ArchiveEvent::ServiceArchiveConfig {
         media_enabled,
+        media_max_bytes: settings.media_max_bytes,
         messenger_excluded: db.blacklisted_keys_for_service(ServiceId::Messenger),
         zalo_excluded: db.blacklisted_keys_for_service(ServiceId::Zalo),
     });
+}
+
+fn resolve_thread_for_key_or_title(
+    db: &ArchiveDb,
+    service: ServiceId,
+    thread_key: &str,
+    thread_title: Option<&str>,
+) -> Result<Option<ThreadSummary>, String> {
+    if let Some(found) = db.find_thread_by_key(service, thread_key)? {
+        return Ok(Some(found));
+    }
+    if let Some(title) = thread_title.map(str::trim).filter(|t| !t.is_empty()) {
+        return db.find_thread_by_title(service, title);
+    }
+    Ok(None)
 }
 
 fn run_worker_loop<F>(
@@ -473,11 +527,23 @@ fn run_worker_loop<F>(
                     if !res.skipped_blacklisted
                         && (changed_count > 0 || !res.pending_media.is_empty())
                     {
+                        let thread_pk = res.thread_pk;
                         on_event(ArchiveEvent::BatchIngested {
-                            thread_pk: res.thread_pk,
+                            thread_pk,
                             changed_count,
                             pending_media: res.pending_media,
                         });
+                        if changed_count > 0 {
+                            if let Some(pk) = thread_pk {
+                                if let Ok(hint) = db.get_thread_archive_hint_for_pk(
+                                    batch.service,
+                                    &batch.thread_key,
+                                    pk,
+                                ) {
+                                    on_event(ArchiveEvent::ThreadArchiveHint(hint));
+                                }
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -533,10 +599,72 @@ fn run_worker_loop<F>(
                 Ok(page) => on_event(ArchiveEvent::MessagesLoaded { request_id, page }),
                 Err(message) => on_event(ArchiveEvent::Error(message)),
             },
+            ArchiveCommand::GetThreadArchiveHint {
+                service,
+                thread_key,
+                thread_title,
+            } => match db.get_thread_archive_hint(service, &thread_key) {
+                Ok(hint) if hint.thread_pk.is_some() => {
+                    on_event(ArchiveEvent::ThreadArchiveHint(hint));
+                }
+                Ok(empty_hint) => {
+                    if let Some(title) = thread_title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        match db.find_thread_by_title(service, title) {
+                            Ok(Some(thread)) => {
+                                match db.get_thread_archive_hint_for_pk(service, &thread_key, thread.id) {
+                                    Ok(hint) => on_event(ArchiveEvent::ThreadArchiveHint(hint)),
+                                    Err(message) => on_event(ArchiveEvent::Error(message)),
+                                }
+                            }
+                            Ok(None) => on_event(ArchiveEvent::ThreadArchiveHint(empty_hint)),
+                            Err(message) => on_event(ArchiveEvent::Error(message)),
+                        }
+                    } else {
+                        on_event(ArchiveEvent::ThreadArchiveHint(empty_hint));
+                    }
+                }
+                Err(message) => on_event(ArchiveEvent::Error(message)),
+            },
+            ArchiveCommand::ResolveAndQueryMessages {
+                request_id,
+                service,
+                thread_key,
+                thread_title,
+                limit,
+                around_id,
+            } => match resolve_thread_for_key_or_title(
+                &db,
+                service,
+                &thread_key,
+                thread_title.as_deref(),
+            ) {
+                Ok(Some(thread)) => match db.list_messages(thread.id, limit, None, around_id) {
+                    Ok(page) => on_event(ArchiveEvent::MessagesLoaded { request_id, page }),
+                    Err(message) => on_event(ArchiveEvent::Error(message)),
+                },
+                Ok(None) => on_event(ArchiveEvent::ResolvedThreadNotFound {
+                    request_id,
+                    service,
+                    thread_key,
+                    title: thread_title.unwrap_or_default(),
+                }),
+                Err(message) => on_event(ArchiveEvent::Error(message)),
+            },
             ArchiveCommand::Search { request_id, query } => match db.search_messages(&query) {
                 Ok(page) => on_event(ArchiveEvent::SearchResults { request_id, page }),
                 Err(message) => on_event(ArchiveEvent::Error(message)),
             },
+            ArchiveCommand::SearchUnified { request_id, query } => {
+                let raw_query = query.query.clone();
+                match db.search_messages(&query) {
+                    Ok(page) => on_event(ArchiveEvent::UnifiedSearchResults {
+                        request_id,
+                        query: raw_query,
+                        page,
+                    }),
+                    Err(message) => on_event(ArchiveEvent::Error(message)),
+                }
+            }
             ArchiveCommand::GetStats => match db.get_stats() {
                 Ok(stats) => on_event(ArchiveEvent::StatsLoaded(stats)),
                 Err(message) => on_event(ArchiveEvent::Error(message)),
@@ -610,6 +738,33 @@ fn run_worker_loop<F>(
                 dest_path,
             } => match export_archive_to_file(&db, &media_store, &scope, format, &dest_path) {
                 Ok(report) => on_event(ArchiveEvent::ExportCompleted(report)),
+                Err(message) => on_event(ArchiveEvent::Error(message)),
+            },
+            ArchiveCommand::ExportThreadByKey {
+                service,
+                thread_key,
+                thread_title,
+                format,
+                dest_path,
+            } => match resolve_thread_for_key_or_title(
+                &db,
+                service,
+                &thread_key,
+                thread_title.as_deref(),
+            ) {
+                Ok(Some(thread)) => match export_archive_to_file(
+                    &db,
+                    &media_store,
+                    &ExportScope::Thread(thread.id),
+                    format,
+                    &dest_path,
+                ) {
+                    Ok(report) => on_event(ArchiveEvent::ExportCompleted(report)),
+                    Err(message) => on_event(ArchiveEvent::Error(message)),
+                },
+                Ok(None) => on_event(ArchiveEvent::Error(
+                    "Đoạn chat hiện tại chưa có tin nhắn nào được lưu để xuất.".to_string(),
+                )),
                 Err(message) => on_event(ArchiveEvent::Error(message)),
             },
             ArchiveCommand::RequestServiceConfigs => {

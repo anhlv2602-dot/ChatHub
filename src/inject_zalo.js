@@ -63,6 +63,29 @@
   // ---------------------------------------------------------------------------
   // Layer 1 Native Notification Bridge (Document-Start Web Notification Shim)
   // ---------------------------------------------------------------------------
+  function isZaloActiveRowBg(bg) {
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return false;
+    // Light mode active tints
+    if (/rgb\(\s*229\s*,\s*239\s*,\s*255\s*\)|rgb\(\s*232\s*,\s*243\s*,\s*255\s*\)/i.test(bg)) {
+      return true;
+    }
+    // Dark mode active tints (blue-tinted slate or translucent Zalo blue)
+    const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i.exec(bg);
+    if (!m) return false;
+    const r = Number(m[1]);
+    const g = Number(m[2]);
+    const b = Number(m[3]);
+    const a = m[4] !== undefined ? Number(m[4]) : 1;
+    if (a <= 0.05) return false;
+    if (b >= r + 12 && b >= g + 4 && r <= 75 && g <= 95 && b <= 150) {
+      return true;
+    }
+    if (r <= 20 && g >= 90 && g <= 150 && b >= 220 && a >= 0.08 && a <= 0.45) {
+      return true;
+    }
+    return false;
+  }
+
   function findActiveZaloThreadMeta() {
     let id = '';
     let title = '';
@@ -75,14 +98,18 @@
       '[data-id="lbl_ChatHeader_Title"]',
       '#header .header-title',
       '#messageViewContainer .header-title',
+      '#header [class*="header-title" i]',
+      '#header [class*="title" i]',
       '[class*="chat-header"] [class*="title"]',
       '.header-title',
+      '#messageViewContainer header h1',
+      '#messageViewContainer header h2',
     ];
     for (let i = 0; i < headerSelectors.length; i += 1) {
       const el = document.querySelector(headerSelectors[i]);
       if (!el) continue;
       const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top > 110) continue;
+      if (r.width <= 0 || r.height <= 0 || r.top < 0 || r.top > 140) continue;
       const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
       if (txt && txt.length <= 100) {
         title = txt;
@@ -93,15 +120,16 @@
     const root = document.getElementById('conversationListId') || findZaloConversationListRoot();
     if (root) {
       const rows = collectZaloConversationRows(root);
-      const limit = Math.min(rows.length, 30);
+      const limit = Math.min(rows.length, 50);
       for (let i = 0; i < limit; i += 1) {
         const rowEl = rows[i].el;
         const cls = typeof rowEl.className === 'string' ? rowEl.className : '';
         const bg = window.getComputedStyle(rowEl).backgroundColor || '';
         const isActive =
-          /\b(?:selected|active)\b/i.test(cls) ||
+          /\b(?:selected|active|is-selected|is-active|conv-selected)\b/i.test(cls) ||
           rowEl.getAttribute('aria-selected') === 'true' ||
-          /rgb\(\s*229\s*,\s*239\s*,\s*255\s*\)|rgb\(\s*232\s*,\s*243\s*,\s*255\s*\)/i.test(bg);
+          rowEl.getAttribute('data-active') === 'true' ||
+          isZaloActiveRowBg(bg);
         if (isActive) {
           const info = extractZaloRowInfo(rowEl, rows[i].rect);
           if (info) {
@@ -111,6 +139,18 @@
             }
           }
           break;
+        }
+      }
+
+      // If Dark Mode / custom theme masked the active row style, resolve canonical ID by title match
+      if (!id && title) {
+        const titleKey = normalizeZaloTitleKey(title);
+        for (let i = 0; i < limit; i += 1) {
+          const info = extractZaloRowInfo(rows[i].el, rows[i].rect);
+          if (info && info.id && normalizeZaloTitleKey(info.title) === titleKey) {
+            id = info.id;
+            break;
+          }
         }
       }
     }
@@ -1312,9 +1352,13 @@
   // ---------------------------------------------------------------------------
   const MAX_ZALO_PREVIEW_BLOB_BYTES = 20 * 1024 * 1024;
   const ZALO_DETACH_BTN_ID = 'chathub-detach-lightbox-btn';
+  const ZALO_ARCHIVE_HINT_PILL_ID = 'chathub-zalo-archive-hint-pill';
+  const ZALO_BACKFILL_PILL_ID = 'chathub-zalo-backfill-pill';
   const ZALO_DURATION_TEXT_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
   const ZALO_TIMESTAMP_HINT_RE =
-    /(?:sendtime|send-time|card-send-time|message-time|timestamp|time-stamp|msg-time)/i;
+    /(?:sendtime|send-time|card-send-time|message-time|timestamp|time-stamp|msg-time|photo-time|card-time|img-time|send-status|\btime\b)/i;
+  const ZALO_NON_PHOTO_CONTAINER_SELECTOR =
+    '#conversationListId, #main-tab, #header, .header, [class*="chat-header" i], #chatInput, .chat-input, [class*="chat-input" i], [class*="preview-img-input" i], #richInput, .composer, [contenteditable="true"], [role="textbox"], .zl-modal, .z-modal, #image-show__thumb, .image-show, [class*="image-show" i], [class*="media-viewer" i], [role="dialog"], [role="menu"], [role="listbox"], .zl-popover, [class*="popover" i], [class*="context-menu" i], #chatInfo, .chat-info, [class*="chat-info" i], [id*="chatInfo" i]';
   const ZALO_VIDEO_PLAY_LABEL_RE =
     /\b(?:play(?:\s+video)?|watch\s+video|video\s+player|reel)\b|phát\s*(?:video|lại)|xem\s+video/i;
   const ZALO_OVERLAY_CTRL_LABEL_RE =
@@ -1453,6 +1497,12 @@
       const stack = document.elementsFromPoint(event.clientX, event.clientY);
       for (let i = 0; i < stack.length && i < 16; i += 1) {
         const el = stack[i];
+        if (
+          el instanceof Element &&
+          el.closest(`#${ZALO_ARCHIVE_HINT_PILL_ID}, #${ZALO_BACKFILL_PILL_ID}`)
+        ) {
+          return null;
+        }
         if (el instanceof HTMLImageElement) {
           return el;
         }
@@ -1463,6 +1513,9 @@
     }
 
     if (!(event.target instanceof Element)) return null;
+    if (event.target.closest(`#${ZALO_ARCHIVE_HINT_PILL_ID}, #${ZALO_BACKFILL_PILL_ID}`)) {
+      return null;
+    }
     if (event.target instanceof HTMLImageElement) return event.target;
     if (isSmallZaloOverlayControl(event.target)) return null;
 
@@ -1488,12 +1541,9 @@
     return null;
   }
 
-  function isZaloAvatarImage(img, rect) {
-    if (img.closest('.zavatar, [class*="avatar" i]')) return true;
-    const src = img.currentSrc || img.getAttribute('src') || '';
-    if (ZALO_AVATAR_SRC_RE.test(src)) return true;
+  function hasZaloCircularRadius(el, rect) {
     if (Math.abs(rect.width - rect.height) <= 14 && rect.width <= 160) {
-      const cs = window.getComputedStyle(img);
+      const cs = window.getComputedStyle(el);
       const radius = (cs.borderTopLeftRadius || '').trim();
       if (radius.endsWith('%')) {
         if (parseFloat(radius) >= 45) return true;
@@ -1503,6 +1553,13 @@
       }
     }
     return false;
+  }
+
+  function isZaloAvatarImage(img, rect) {
+    if (img.closest('.zavatar, [class*="avatar" i]')) return true;
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (ZALO_AVATAR_SRC_RE.test(src)) return true;
+    return hasZaloCircularRadius(img, rect);
   }
 
   function isZaloTimestampNode(el, stopAt) {
@@ -1517,6 +1574,36 @@
     return false;
   }
 
+  function hasCenteredZaloPlayOverlay(container, rect) {
+    const nodes = container.querySelectorAll('svg, i, button, [role="button"], [class*="play" i]');
+    const limit = Math.min(nodes.length, 24);
+    const centerX = rect.left + rect.width * 0.5;
+    const centerY = rect.top + rect.height * 0.5;
+    const tolX = Math.max(26, rect.width * 0.24);
+    const tolY = Math.max(26, rect.height * 0.24);
+    for (let i = 0; i < limit; i += 1) {
+      const nr = nodes[i].getBoundingClientRect();
+      if (nr.width < 18 || nr.width > 92 || nr.height < 18 || nr.height > 92) continue;
+      const nx = nr.left + nr.width * 0.5;
+      const ny = nr.top + nr.height * 0.5;
+      if (Math.abs(nx - centerX) <= tolX && Math.abs(ny - centerY) <= tolY) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasZaloDurationHint(el, stopAt) {
+    let cur = el;
+    while (cur && cur !== stopAt && cur !== document.body) {
+      const cls = typeof cur.className === 'string' ? cur.className : cur.getAttribute('class') || '';
+      const meta = `${cur.id || ''} ${cls} ${cur.getAttribute('data-id') || ''}`;
+      if (/(?:duration|video|length|media-time)/i.test(meta)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function hasZaloVideoThumbnailCues(img, rect) {
     if (img.closest('[class*="video" i], [data-id*="Video" i]')) return true;
     let cur = img.parentElement;
@@ -1526,7 +1613,7 @@
       if (cur.querySelector('video')) return true;
       if (
         cur.querySelector(
-          '.fa-play, [class*="play-icon" i], [class*="icon-play" i], [class*="btn-play" i]'
+          '.fa-play, [class*="play-icon" i], [class*="icon-play" i], [class*="btn-play" i], [class*="video-play" i], [data-id*="Play" i]'
         )
       ) {
         return true;
@@ -1542,6 +1629,8 @@
       }
       const spans = cur.querySelectorAll('span, div');
       const limit = Math.min(spans.length, 24);
+      let centeredPlayChecked = false;
+      let centeredPlayFound = false;
       for (let i = 0; i < limit; i += 1) {
         const el = spans[i];
         if (el.children.length > 0) continue;
@@ -1557,12 +1646,73 @@
           er.top >= rect.top - 4 &&
           er.bottom <= rect.bottom + 4
         ) {
-          return true;
+          if (hasZaloDurationHint(el, cur)) {
+            return true;
+          }
+          if (!centeredPlayChecked) {
+            centeredPlayChecked = true;
+            centeredPlayFound = hasCenteredZaloPlayOverlay(cur, rect);
+          }
+          if (centeredPlayFound) {
+            return true;
+          }
         }
       }
       cur = cur.parentElement;
     }
     return false;
+  }
+
+  function extractZaloBgImageUrl(el) {
+    if (!(el instanceof Element)) return '';
+    const bg = window.getComputedStyle(el).backgroundImage || '';
+    if (!bg || bg === 'none') return '';
+    const m = /url\(\s*["']?(https:\/\/[^"')\s]+)["']?\s*\)/i.exec(bg);
+    if (!m) return '';
+    const url = m[1];
+    if (!isAllowedZaloPreviewUrl(url)) return '';
+    if (ZALO_STICKER_SRC_RE.test(url) || ZALO_AVATAR_SRC_RE.test(url)) return '';
+    return url;
+  }
+
+  function findClickedZaloBgPhoto(event) {
+    if (hasZaloFullscreenOverlay()) return null;
+    if (event.clientY < 64) return null;
+    const msgContainer =
+      document.getElementById('messageViewContainer') ||
+      document.getElementById('messageView');
+    if (!msgContainer) return null;
+    if (typeof document.elementsFromPoint !== 'function') return null;
+
+    const stack = document.elementsFromPoint(event.clientX, event.clientY);
+    for (let i = 0; i < stack.length && i < 12; i += 1) {
+      const el = stack[i];
+      if (
+        el instanceof Element &&
+        el.closest(`#${ZALO_ARCHIVE_HINT_PILL_ID}, #${ZALO_BACKFILL_PILL_ID}`)
+      ) {
+        return null;
+      }
+      if (isSmallZaloOverlayControl(el)) return null;
+      if (!(el instanceof Element) || !msgContainer.contains(el)) continue;
+      if (el.closest(ZALO_NON_PHOTO_CONTAINER_SELECTOR)) continue;
+      const url = extractZaloBgImageUrl(el);
+      if (!url) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 64 || rect.height < 64) continue;
+      if (rect.top < 64 && rect.height < 110) continue;
+      if (
+        el.closest(
+          '.zavatar, [class*="avatar" i], [class*="sticker" i], [class*="emoji" i], [class*="gif" i], [data-id*="Sticker" i], [class*="link-preview" i], [class*="card-link" i], [class*="url-preview" i], .card--link'
+        )
+      ) {
+        continue;
+      }
+      if (hasZaloCircularRadius(el, rect)) continue;
+      if (hasZaloVideoThumbnailCues(el, rect)) continue;
+      return { el, url };
+    }
+    return null;
   }
 
   function isDetachableZaloChatImage(img, event) {
@@ -1576,19 +1726,15 @@
       document.getElementById('messageViewContainer') ||
       document.getElementById('messageView');
     if (!msgContainer || !msgContainer.contains(img)) return false;
-    if (
-      img.closest(
-        '#conversationListId, #main-tab, #header, .header, [class*="chat-header" i], #chatInput, .chat-input, [class*="chat-input" i], [class*="preview-img-input" i], #richInput, .composer, [contenteditable="true"], [role="textbox"], .zl-modal, .z-modal, #image-show__thumb, .image-show, [class*="image-show" i], [class*="media-viewer" i], [role="dialog"], [role="menu"], [role="listbox"], .zl-popover, [class*="popover" i], [class*="context-menu" i], #chatInfo, .chat-info, [class*="chat-info" i], [id*="chatInfo" i]'
-      )
-    ) {
+    if (img.closest(ZALO_NON_PHOTO_CONTAINER_SELECTOR)) {
       return false;
     }
     if (event.clientY < 64) return false;
     const rect = img.getBoundingClientRect();
     if (rect.top < 64 && rect.height < 110) return false;
 
-    // Gate 2: Minimum size gate
-    if (rect.width < 90 || rect.height < 90) return false;
+    // Gate 2: Minimum size gate (supports 64px+ multi-photo album tiles)
+    if (rect.width < 64 || rect.height < 64) return false;
     if (img.complete && (img.naturalWidth < 60 || img.naturalHeight < 60)) return false;
 
     // Gate 3: Exclude avatars
@@ -1666,17 +1812,27 @@
 
     const msgContainer = document.getElementById('messageViewContainer');
     const convList = document.getElementById('conversationListId');
-    const pickLargestFrom = (nodes) => {
+    const pickLargestFrom = (nodes, allowShifted) => {
       let bestImg = null;
       let bestArea = 0;
+      const minDim = allowShifted ? 120 : 140;
       for (let i = 0; i < nodes.length; i += 1) {
         const img = nodes[i];
         if (convList && convList.contains(img)) continue;
         if (img.closest('.zavatar, [class*="avatar" i]')) continue;
         const r = img.getBoundingClientRect();
-        if (r.width < 140 || r.height < 140) continue;
+        if (r.width < minDim || r.height < minDim) continue;
         if (r.height <= 96 && r.top >= vh - 150) continue;
-        if (r.right < vw * 0.18 || r.left > vw * 0.82 || r.bottom < vh * 0.14 || r.top > vh * 0.86) {
+        if (allowShifted) {
+          if (r.right < vw * 0.1 || r.left > vw * 0.9 || r.bottom < vh * 0.08 || r.top > vh * 0.95) {
+            continue;
+          }
+        } else if (
+          r.right < vw * 0.18 ||
+          r.left > vw * 0.82 ||
+          r.bottom < vh * 0.14 ||
+          r.top > vh * 0.86
+        ) {
           continue;
         }
         if (img.complete && img.naturalWidth === 0) continue;
@@ -1696,13 +1852,133 @@
     const modalImgs = document.querySelectorAll(
       '#image-show__thumb img, .image-show img, [class*="image-show" i] img, [class*="media-viewer" i] img, .zl-modal img, .z-modal img, [role="dialog"] img'
     );
-    const inModal = pickLargestFrom(modalImgs);
+    const inModal = pickLargestFrom(modalImgs, true);
     if (inModal) return inModal;
 
     const allImgs = Array.from(document.querySelectorAll('img')).filter(
       (img) => (!msgContainer || !msgContainer.contains(img)) && (!convList || !convList.contains(img))
     );
-    return pickLargestFrom(allImgs);
+    return pickLargestFrom(allImgs, false);
+  }
+
+  const ZALO_LB_REPAIR_PROPS = [
+    'position',
+    'top',
+    'left',
+    'right',
+    'bottom',
+    'transform',
+    'margin',
+    'max-width',
+    'max-height',
+    'width',
+    'height',
+    'object-fit',
+    'z-index',
+  ];
+  let repairedZaloLbImg = null;
+  let repairedZaloLbSavedStyle = null;
+  let zaloLbResizeTriedSrc = '';
+  let zaloLbUserInteractedSrc = '';
+  let zaloLbRepairRecheckTimer = null;
+
+  function restoreZaloLightboxImageStyle() {
+    if (repairedZaloLbImg && repairedZaloLbImg.style && repairedZaloLbSavedStyle) {
+      for (let i = 0; i < ZALO_LB_REPAIR_PROPS.length; i += 1) {
+        const prop = ZALO_LB_REPAIR_PROPS[i];
+        const prev = repairedZaloLbSavedStyle[prop];
+        if (prev && prev.value) {
+          repairedZaloLbImg.style.setProperty(prop, prev.value, prev.priority);
+        } else {
+          repairedZaloLbImg.style.removeProperty(prop);
+        }
+      }
+      delete repairedZaloLbImg.dataset.chathubLbRepaired;
+    }
+    repairedZaloLbImg = null;
+    repairedZaloLbSavedStyle = null;
+  }
+
+  function isZaloLightboxImageMispositioned(lbImg) {
+    if (!lbImg || !lbImg.isConnected) return false;
+    if (!lbImg.complete || lbImg.naturalWidth <= 0 || lbImg.naturalHeight <= 0) return false;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 360 || vh < 260) return false;
+    const r = lbImg.getBoundingClientRect();
+    const canvasTop = 44;
+    const canvasBottom = Math.max(canvasTop + 120, vh - 56);
+    const canvasH = canvasBottom - canvasTop;
+    const visH = Math.max(0, Math.min(r.bottom, canvasBottom) - Math.max(r.top, canvasTop));
+    const isZoomedLarge = r.width >= vw * 0.75 || r.height >= canvasH * 0.85;
+    const pushedDown = r.top > canvasTop + canvasH * 0.5 && r.bottom > canvasBottom - 24;
+    const pushedUp = r.bottom < canvasTop + canvasH * 0.35;
+    const heavilyClipped = r.height >= 120 && visH < r.height * 0.55;
+    return !isZoomedLarge && (pushedDown || pushedUp || heavilyClipped);
+  }
+
+  function repairZaloLightboxLayout(lbImg) {
+    if (!lbImg) {
+      restoreZaloLightboxImageStyle();
+      zaloLbResizeTriedSrc = '';
+      zaloLbUserInteractedSrc = '';
+      if (zaloLbRepairRecheckTimer) {
+        clearTimeout(zaloLbRepairRecheckTimer);
+        zaloLbRepairRecheckTimer = null;
+      }
+      return;
+    }
+    const srcKey = lbImg.currentSrc || lbImg.getAttribute('src') || '';
+    if (repairedZaloLbImg && repairedZaloLbImg !== lbImg) {
+      restoreZaloLightboxImageStyle();
+    }
+    if (srcKey && zaloLbUserInteractedSrc === srcKey) {
+      return;
+    }
+    if (lbImg.dataset.chathubLbRepaired === '1') {
+      return;
+    }
+    if (!isZaloLightboxImageMispositioned(lbImg)) {
+      return;
+    }
+    if (zaloLbResizeTriedSrc !== srcKey) {
+      zaloLbResizeTriedSrc = srcKey;
+      dispatchSyntheticResize();
+      if (zaloLbRepairRecheckTimer) {
+        clearTimeout(zaloLbRepairRecheckTimer);
+      }
+      zaloLbRepairRecheckTimer = setTimeout(() => {
+        zaloLbRepairRecheckTimer = null;
+        syncZaloLightboxDetachBtn();
+      }, 140);
+      return;
+    }
+
+    const saved = {};
+    for (let i = 0; i < ZALO_LB_REPAIR_PROPS.length; i += 1) {
+      const prop = ZALO_LB_REPAIR_PROPS[i];
+      saved[prop] = {
+        value: lbImg.style.getPropertyValue(prop),
+        priority: lbImg.style.getPropertyPriority(prop),
+      };
+    }
+    repairedZaloLbImg = lbImg;
+    repairedZaloLbSavedStyle = saved;
+    lbImg.dataset.chathubLbRepaired = '1';
+
+    lbImg.style.setProperty('position', 'fixed', 'important');
+    lbImg.style.setProperty('top', '50%', 'important');
+    lbImg.style.setProperty('left', '50%', 'important');
+    lbImg.style.setProperty('right', 'auto', 'important');
+    lbImg.style.setProperty('bottom', 'auto', 'important');
+    lbImg.style.setProperty('transform', 'translate(-50%, -50%)', 'important');
+    lbImg.style.setProperty('margin', '0', 'important');
+    lbImg.style.setProperty('max-width', 'calc(100vw - 96px)', 'important');
+    lbImg.style.setProperty('max-height', 'calc(100vh - 132px)', 'important');
+    lbImg.style.setProperty('width', 'auto', 'important');
+    lbImg.style.setProperty('height', 'auto', 'important');
+    lbImg.style.setProperty('object-fit', 'contain', 'important');
+    lbImg.style.setProperty('z-index', '2147483640', 'important');
   }
 
   function closeZaloNativeLightbox() {
@@ -1749,6 +2025,7 @@
     const lbImg = findZaloLightboxImage();
     if (!lbImg) return false;
     if (!dispatchZaloImagePreview(lbImg)) return false;
+    restoreZaloLightboxImageStyle();
     removeZaloLightboxDetachBtn();
     closeZaloNativeLightbox();
     if (unifiedModeActive) {
@@ -1762,9 +2039,15 @@
     const lbImg = findZaloLightboxImage();
     const existing = document.getElementById(ZALO_DETACH_BTN_ID);
     if (!lbImg) {
+      repairZaloLightboxLayout(null);
       if (existing) existing.remove();
+      updateZaloArchiveHintPill();
+      updateZaloBackfillPill();
       return;
     }
+    repairZaloLightboxLayout(lbImg);
+    updateZaloArchiveHintPill();
+    updateZaloBackfillPill();
     if (existing) return;
 
     const btn = document.createElement('button');
@@ -1774,15 +2057,14 @@
     btn.title = 'Tách ảnh ra cửa sổ nổi độc lập (O)';
     btn.style.cssText = [
       'position:fixed',
-      'top:14px',
-      'left:50%',
-      'transform:translateX(-50%)',
+      'top:5px',
+      'left:14px',
       'z-index:2147483646',
       'display:inline-flex',
       'align-items:center',
       'gap:6px',
-      'height:32px',
-      'padding:0 14px',
+      'height:28px',
+      'padding:0 12px',
       'border-radius:999px',
       'border:1px solid rgba(255,255,255,0.2)',
       'background:rgba(24,26,30,0.86)',
@@ -1836,7 +2118,12 @@
   document.addEventListener(
     'click',
     (event) => {
-      if (event.target instanceof Element && event.target.closest(`#${ZALO_DETACH_BTN_ID}`)) {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(
+          `#${ZALO_DETACH_BTN_ID}, #${ZALO_ARCHIVE_HINT_PILL_ID}, #${ZALO_BACKFILL_PILL_ID}`
+        )
+      ) {
         return;
       }
 
@@ -1856,6 +2143,14 @@
             event.stopImmediatePropagation();
             return;
           }
+        }
+        const bgPhoto = findClickedZaloBgPhoto(event);
+        if (bgPhoto) {
+          sendIpc({ action: 'open_image_preview', url: bgPhoto.url });
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          return;
         }
       }
 
@@ -3397,11 +3692,50 @@
   document.addEventListener(
     'click',
     (event) => {
+      if (
+        event.target instanceof Element &&
+        event.target.closest('#chathub-zalo-archive-hint-pill, #chathub-zalo-backfill-pill')
+      ) {
+        return;
+      }
+      if (
+        repairedZaloLbImg &&
+        repairedZaloLbImg.isConnected &&
+        hasZaloFullscreenOverlay() &&
+        event.clientY >= window.innerHeight - 84
+      ) {
+        zaloLbUserInteractedSrc =
+          repairedZaloLbImg.currentSrc || repairedZaloLbImg.getAttribute('src') || '';
+        restoreZaloLightboxImageStyle();
+      }
       if (unifiedModeActive) scheduleZaloOverlayYieldCheck([25, 110, 260, 550]);
       scheduleZaloLightboxDetachSync([80, 260, 560]);
       const convRoot = document.getElementById('conversationListId') || findZaloConversationListRoot();
       if (convRoot && event.target instanceof Node && convRoot.contains(event.target)) {
         onZaloArchivePossibleThreadSwitch();
+      }
+      if (event.target instanceof Element && !isZaloAuthScreen()) {
+        const msgView = document.getElementById('messageViewContainer');
+        if (msgView && msgView.contains(event.target)) {
+          const sendBtn = event.target.closest(
+            '[data-id="btn_Chat_Send"], [data-id*="Send" i], [class*="send-msg-btn" i], [class*="btn-send" i], button, [role="button"]'
+          );
+          if (sendBtn && msgView.contains(sendBtn)) {
+            const metaLbl = `${sendBtn.getAttribute('data-id') || ''} ${sendBtn.getAttribute('aria-label') || ''} ${sendBtn.getAttribute('title') || ''} ${typeof sendBtn.className === 'string' ? sendBtn.className : ''}`;
+            const r = sendBtn.getBoundingClientRect();
+            const isSendCue =
+              /(?:btn_Chat_Send|send-msg-btn|btn-send|\bgửi\b|\bsend\b)/i.test(metaLbl) ||
+              (r.width > 0 &&
+                r.width <= 68 &&
+                r.height > 0 &&
+                r.height <= 68 &&
+                r.bottom >= window.innerHeight - 130 &&
+                r.left >= window.innerWidth * 0.45);
+            if (isSendCue) {
+              scheduleZaloArchiveRetries([450, 1300]);
+            }
+          }
+        }
       }
     },
     { capture: true, passive: true }
@@ -3887,9 +4221,16 @@
       } else if (isZaloRailEffectivelyHidden()) {
         scheduleZaloRailSync(140);
       }
+      updateZaloArchiveHintPill();
+      updateZaloBackfillPill();
     },
     { passive: true }
   );
+  window.addEventListener('focus', () => {
+    if (!isZaloAuthScreen()) {
+      scheduleZaloArchiveCapture(420);
+    }
+  });
   // ---------------------------------------------------------------------------
   // PA 3+ Hybrid Local Archive: Event-Driven Passive Capture & Backfill (0-idle-CPU)
   // ZERO MutationObserver({ subtree: true }) on #messageViewContainer and ZERO setInterval.
@@ -3905,13 +4246,23 @@
   const ZALO_ARCHIVE_DATE_RE =
     /(?:hôm\s+nay|hôm\s+qua|today|yesterday|\d{1,2}[\/.-]\d{1,2}(?:[\/.-]\d{2,4})?|\d{4}-\d{2}-\d{2}|t[2-7]|cn|thứ\s+[2-7]|chủ\s+nhật)/i;
   const ZALO_ARCHIVE_TIME_RE = /^\d{1,2}:\d{2}(?:\s*(?:am|pm|sa|ch))?$/i;
+  const ZALO_ARCHIVE_STATUS_NOISE_RE =
+    /^(?:đã\s+(?:gửi|nhận|xem)|đang\s+gửi|chưa\s+gửi|sent|delivered|seen|sending|trả\s+lời|chuyển\s+tiếp|sao\s+chép|thu\s+hồi|xem\s+thêm|reply|forward|copy|more)$/i;
 
   let zaloArchiveMediaEnabled = true;
   let zaloArchiveExcludedKeys = new Set();
   const zaloArchiveSessionCache = new Map();
   const zaloArchiveBlobSentSet = new Set();
   let zaloArchiveCaptureTimer = null;
+  let zaloArchiveCaptureDueAt = 0;
+  let zaloArchiveRetryTimer = null;
+  let zaloArchiveRetryGen = 0;
   let zaloArchiveLastScrollTs = 0;
+  let lastReportedZaloThreadKey = '';
+  let lastReportedZaloThreadTitle = '';
+
+  let zaloThreadArchiveHint = null;
+  let lastZaloDomStatsByThread = { threadId: '', visibleCount: 0, oldestMs: null };
 
   let zaloBackfillRunning = false;
   let zaloBackfillToken = 0;
@@ -4076,19 +4427,75 @@
       .catch(() => {});
   }
 
+  function isZaloBubbleNodeHidden(el, stopAt) {
+    if (!el || !(el instanceof Element)) return true;
+    const stop = stopAt || document.body;
+    let cur = el;
+    for (let depth = 0; cur && depth < 5; depth += 1) {
+      const r = cur.getBoundingClientRect();
+      const cs = window.getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') {
+        return true;
+      }
+      if (
+        (cs.clip && cs.clip.startsWith('rect(0')) ||
+        (cs.clipPath && (cs.clipPath.includes('inset(50%') || cs.clipPath.includes('inset(100%')))
+      ) {
+        return true;
+      }
+      if (depth === 0 && (r.width <= 1 || r.height <= 1)) {
+        return true;
+      }
+      if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') {
+        return true;
+      }
+      if (cur === stop || cur === document.body) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function findZaloTextBlock(el, stopAt) {
+    let cur = el;
+    while (cur && cur !== stopAt && cur !== document.body) {
+      const tag = cur.tagName;
+      if (tag === 'P' || tag === 'DIV' || tag === 'LI' || tag === 'BLOCKQUOTE') {
+        return cur;
+      }
+      const disp = window.getComputedStyle(cur).display;
+      if (disp === 'block' || disp === 'flex' || disp === 'grid' || disp === 'list-item') {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return stopAt || el;
+  }
+
   function extractZaloBubbleText(itemEl) {
+    // Tier 1: expanded known Zalo text selectors
     const textNodes = itemEl.querySelectorAll(
-      '[data-component="message-text-content"], .text-is-message, .card--text .text, .chat-message-content .text, .text'
+      '[data-component="message-text-content"], .text-is-message, .card--text .text, .chat-message-content .text, .text, [data-id*="txt" i], [class*="message-text" i], [class*="msg-text" i]'
     );
     const parts = [];
+    const keptEls = [];
     for (let i = 0; i < textNodes.length; i += 1) {
       const el = textNodes[i];
-      if (isZaloTimestampNode(el, itemEl)) continue;
-      if (el.closest('[class*="sender-name" i], [class*="reaction" i], [class*="msg-action" i], button')) {
+      if (!el || !el.isConnected) continue;
+      if (keptEls.some((k) => k.contains(el))) continue;
+      if (isZaloTimestampNode(el, itemEl) || isZaloRowActionControl(el, itemEl)) continue;
+      if (
+        el.closest(
+          '.message-sender-name-content, [class*="sender-name" i], .chat-item__sender, [class*="react" i], [class*="quote" i], [class*="reply-box" i], [class*="msg-action" i], button, [role="button"], [role="toolbar"]'
+        )
+      ) {
         continue;
       }
+      if (isZaloBubbleNodeHidden(el, itemEl)) continue;
       const txt = (el.innerText || el.textContent || '').trim();
-      if (!txt || ZALO_ARCHIVE_TIME_RE.test(txt)) continue;
+      if (!txt || ZALO_ARCHIVE_TIME_RE.test(txt) || ZALO_ARCHIVE_STATUS_NOISE_RE.test(txt)) {
+        continue;
+      }
+      keptEls.push(el);
       if (parts.length === 0 || parts[parts.length - 1] !== txt) {
         parts.push(txt);
       }
@@ -4097,25 +4504,343 @@
       return parts.join('\n').trim();
     }
 
-    // Fallback for recalled messages or non-standard Zalo card layouts
+    // Tier 2: semantic TreeWalker fallback — captures text regardless of Zalo CSS class renames,
+    // joining inline spans within the same block with spaces and distinct blocks with newlines.
+    const blockLines = [];
+    let currentBlock = null;
+    let currentTokens = [];
+    const flushBlock = () => {
+      if (currentTokens.length === 0) return;
+      const line = currentTokens.join(' ').replace(/\s+([,.;:!?)\]])/g, '$1').trim();
+      if (line && (blockLines.length === 0 || blockLines[blockLines.length - 1] !== line)) {
+        blockLines.push(line);
+      }
+      currentTokens = [];
+    };
+
+    const walker = document.createTreeWalker(itemEl, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    let scanned = 0;
+    while (node && scanned < 140) {
+      scanned += 1;
+      const parent = node.parentElement;
+      if (
+        parent &&
+        !parent.closest(
+          'svg, script, style, time, button, [role="button"], [role="toolbar"], .message-sender-name-content, [class*="sender-name" i], .chat-item__sender, [class*="react" i], [class*="quote" i], [class*="reply-box" i], [class*="msg-action" i], [class*="status" i], [class*="send-time" i], [class*="sendtime" i], [class*="card-send-time" i], [class*="avatar" i], [class*="seen" i], [class*="like-btn" i], [class*="emoji-picker" i], [class*="badge" i]'
+        ) &&
+        !isZaloTimestampNode(parent, itemEl) &&
+        !isZaloRowActionControl(parent, itemEl) &&
+        !isZaloBubbleNodeHidden(parent, itemEl)
+      ) {
+        const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (txt && !ZALO_ARCHIVE_TIME_RE.test(txt) && !ZALO_ARCHIVE_STATUS_NOISE_RE.test(txt)) {
+          const pRect = parent.getBoundingClientRect();
+          const isSmallCountBadge =
+            /^\+?\d{1,3}$/.test(txt) &&
+            (Boolean(
+              parent.closest('[class*="react" i], [class*="count" i], [class*="like" i], [class*="emoji" i]')
+            ) ||
+              (pRect.width <= 26 &&
+                pRect.height <= 22 &&
+                Boolean(parent.parentElement && parent.parentElement.querySelector('img, svg'))));
+          if (!isSmallCountBadge) {
+            const blk = findZaloTextBlock(parent, itemEl);
+            if (currentBlock && blk !== currentBlock) {
+              flushBlock();
+            }
+            currentBlock = blk;
+            if (currentTokens.length === 0 || currentTokens[currentTokens.length - 1] !== txt) {
+              currentTokens.push(txt);
+            }
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+    flushBlock();
+    if (blockLines.length > 0) {
+      return blockLines.join('\n').trim();
+    }
+
+    // Fallback for recalled messages
     const raw = (itemEl.innerText || itemEl.textContent || '').trim();
     if (ZALO_ARCHIVE_RECALLED_RE.test(raw)) {
       return 'Tin nhắn đã được thu hồi';
     }
+
+    // Fallback for emoji-only bubbles (<img alt> <= 28x28)
+    const imgs = itemEl.querySelectorAll('img[alt]');
+    const emojiChars = [];
+    for (let i = 0; i < imgs.length; i += 1) {
+      const img = imgs[i];
+      if (img.closest('[class*="reaction" i], [class*="avatar" i], [class*="sticker" i], button')) {
+        continue;
+      }
+      const r = img.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || r.width > 28 || r.height > 28) continue;
+      const alt = (img.getAttribute('alt') || '').trim();
+      if (alt && alt.length <= 8 && !ZALO_ARCHIVE_STATUS_NOISE_RE.test(alt)) {
+        emojiChars.push(alt);
+      }
+    }
+    if (emojiChars.length > 0) {
+      return emojiChars.join('');
+    }
     return '';
+  }
+
+  function isZaloDateDividerNode(el) {
+    if (!el) return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (el.id && el.id.startsWith('bb_msg_id_')) return false;
+    if (el.querySelector('[id^="bb_msg_id_"]')) return false;
+    if (/\b(?:chat-date|block-date)\b/i.test(cls)) return true;
+    if (/date/i.test(cls) && !/(?:message-item|chat-message|chat-item)/i.test(cls)) {
+      return true;
+    }
+    return false;
+  }
+
+  function reportZaloActiveThreadIfChanged(force) {
+    if (isZaloAuthScreen()) {
+      if (lastReportedZaloThreadKey) {
+        lastReportedZaloThreadKey = '';
+        lastReportedZaloThreadTitle = '';
+        zaloThreadArchiveHint = null;
+        hideZaloArchiveHintPill();
+      }
+      return;
+    }
+    const meta = getZaloArchiveThreadMeta();
+    const id = meta.id || '';
+    const title = meta.title || '';
+    if (!id) return;
+    if (
+      force ||
+      id !== lastReportedZaloThreadKey ||
+      (title && title !== lastReportedZaloThreadTitle)
+    ) {
+      const idChanged = id !== lastReportedZaloThreadKey;
+      lastReportedZaloThreadKey = id;
+      lastReportedZaloThreadTitle = title;
+      if (idChanged) {
+        zaloThreadArchiveHint = null;
+        hideZaloArchiveHintPill();
+      }
+      sendIpc({
+        action: 'active_thread_changed',
+        thread_id: id,
+        thread_title: title,
+      });
+    }
+  }
+
+  function hideZaloArchiveHintPill() {
+    const el = document.getElementById(ZALO_ARCHIVE_HINT_PILL_ID);
+    if (el) el.style.display = 'none';
+  }
+
+  function updateZaloArchiveHintPill() {
+    if (isZaloAuthScreen() || zaloBackfillRunning || hasZaloFullscreenOverlay()) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+    const hint = zaloThreadArchiveHint;
+    if (!hint || !hint.threadId || !(hint.totalCount > 0)) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+    const meta = getZaloArchiveThreadMeta();
+    if (!meta.id || meta.id.trim() !== hint.threadId.trim()) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+    const scroller = findZaloMessageScroller();
+    if (!scroller || scroller.scrollTop > 48) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+    const domSame = lastZaloDomStatsByThread.threadId === meta.id;
+    const visibleCount = domSame ? lastZaloDomStatsByThread.visibleCount : 0;
+    const domOldestMs = domSame ? lastZaloDomStatsByThread.oldestMs : null;
+    const hasOlderOnDisk =
+      hint.totalCount > visibleCount ||
+      (typeof hint.oldestMs === 'number' &&
+        typeof domOldestMs === 'number' &&
+        hint.oldestMs < domOldestMs - 60000);
+    if (!hasOlderOnDisk) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+
+    const sRect = scroller.getBoundingClientRect();
+    if (sRect.width < 200 || sRect.height < 120) {
+      hideZaloArchiveHintPill();
+      return;
+    }
+
+    let pill = document.getElementById(ZALO_ARCHIVE_HINT_PILL_ID);
+    if (!pill) {
+      pill = document.createElement('button');
+      pill.id = ZALO_ARCHIVE_HINT_PILL_ID;
+      pill.type = 'button';
+      pill.addEventListener(
+        'click',
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          const curMeta = getZaloArchiveThreadMeta();
+          sendIpc({
+            action: 'open_inline_archive',
+            thread_id: curMeta.id || hint.threadId,
+            thread_title: curMeta.title || '',
+          });
+        },
+        true
+      );
+      (document.documentElement || document.body).appendChild(pill);
+    }
+
+    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const extra = Math.max(0, hint.totalCount - visibleCount);
+    pill.textContent =
+      extra > 0
+        ? `↑ Xem thêm ${extra} tin cũ đã lưu trên máy`
+        : `↑ Xem ${hint.totalCount} tin đã lưu trên máy`;
+    pill.title = 'Mở lịch sử tin nhắn đã lưu cục bộ (⌘⇧H)';
+    pill.style.cssText = [
+      'position:fixed',
+      `left:${Math.round(sRect.left + sRect.width / 2)}px`,
+      `top:${Math.round(Math.max(8, sRect.top + 8))}px`,
+      'transform:translateX(-50%)',
+      'z-index:2147483640',
+      'display:inline-flex',
+      'align-items:center',
+      'justify-content:center',
+      'height:30px',
+      'padding:0 13px',
+      'border-radius:999px',
+      `border:1px solid ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)'}`,
+      `background:${dark ? 'rgba(30,33,40,0.88)' : 'rgba(255,255,255,0.92)'}`,
+      `color:${dark ? '#7cb7ff' : '#0068ff'}`,
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif',
+      'font-size:12px',
+      'font-weight:550',
+      'line-height:1',
+      'cursor:pointer',
+      'white-space:nowrap',
+      'backdrop-filter:blur(12px)',
+      '-webkit-backdrop-filter:blur(12px)',
+      `box-shadow:${dark ? '0 3px 12px rgba(0,0,0,0.42)' : '0 2px 10px rgba(15,23,42,0.12)'}`,
+      'user-select:none',
+      '-webkit-user-select:none',
+    ].join(';');
+  }
+
+  window.__chathubSetThreadArchiveHint = (hint) => {
+    if (!hint || typeof hint !== 'object') {
+      zaloThreadArchiveHint = null;
+      hideZaloArchiveHintPill();
+      return;
+    }
+    zaloThreadArchiveHint = {
+      threadId: typeof hint.threadId === 'string' ? hint.threadId.trim() : '',
+      totalCount: Number(hint.totalCount) || 0,
+      oldestMs: typeof hint.oldestMs === 'number' ? hint.oldestMs : null,
+    };
+    updateZaloArchiveHintPill();
+  };
+
+  function updateZaloBackfillPill() {
+    let pill = document.getElementById(ZALO_BACKFILL_PILL_ID);
+    if (!zaloBackfillRunning) {
+      if (pill) pill.remove();
+      return;
+    }
+    if (hasZaloFullscreenOverlay()) {
+      if (pill) pill.style.display = 'none';
+      return;
+    }
+    const scroller = findZaloMessageScroller();
+    const sRect = scroller ? scroller.getBoundingClientRect() : null;
+    const topPx = sRect ? Math.round(Math.max(10, sRect.top + 10)) : 56;
+    const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = ZALO_BACKFILL_PILL_ID;
+      const label = document.createElement('span');
+      label.dataset.role = 'label';
+      const sep = document.createElement('span');
+      sep.textContent = '·';
+      sep.style.opacity = '0.5';
+      const stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.textContent = 'Dừng';
+      stopBtn.style.cssText =
+        'border:none;background:transparent;color:inherit;font:inherit;font-weight:650;cursor:pointer;padding:0 2px;text-decoration:underline;';
+      stopBtn.addEventListener(
+        'click',
+        (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          stopZaloBackfill('stopped');
+        },
+        true
+      );
+      pill.appendChild(label);
+      pill.appendChild(sep);
+      pill.appendChild(stopBtn);
+      (document.documentElement || document.body).appendChild(pill);
+    }
+
+    const labelEl = pill.querySelector('[data-role="label"]');
+    if (labelEl) {
+      labelEl.textContent = `Đang kéo tin cũ: +${zaloBackfillAdded} tin`;
+    }
+    pill.style.cssText = [
+      'position:fixed',
+      `top:${topPx}px`,
+      'right:16px',
+      'z-index:2147483641',
+      'display:inline-flex',
+      'align-items:center',
+      'gap:6px',
+      'height:30px',
+      'padding:0 12px',
+      'border-radius:999px',
+      `border:1px solid ${dark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.14)'}`,
+      `background:${dark ? 'rgba(26,30,38,0.92)' : 'rgba(255,255,255,0.94)'}`,
+      `color:${dark ? '#f2f4f8' : '#17191e'}`,
+      'font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif',
+      'font-size:12px',
+      'font-weight:500',
+      'line-height:1',
+      'backdrop-filter:blur(12px)',
+      '-webkit-backdrop-filter:blur(12px)',
+      `box-shadow:${dark ? '0 3px 12px rgba(0,0,0,0.45)' : '0 2px 10px rgba(15,23,42,0.14)'}`,
+      'user-select:none',
+      '-webkit-user-select:none',
+    ].join(';');
   }
 
   function captureZaloVisibleMessages(isBackfill) {
     if (isZaloAuthScreen()) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
     const meta = getZaloArchiveThreadMeta();
+    if (meta.id) {
+      reportZaloActiveThreadIfChanged(false);
+    }
     if (!meta.id || zaloArchiveExcludedKeys.has(meta.id)) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
     const container = document.getElementById('messageViewContainer');
     if (!container || !container.isConnected) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
     const scroller = findZaloMessageScroller() || container;
     const scrollerRect = scroller.getBoundingClientRect();
@@ -4123,10 +4848,10 @@
 
     // Collect date dividers and message nodes in exact DOM document order
     const nodes = scroller.querySelectorAll(
-      '.chat-date, .block-date, [class*="block-date" i], [class*="chat-date" i], [id^="bb_msg_id_"], .chat-item, [data-id*="div_ReceivedMsg"], [data-id*="div_SentMsg"]'
+      '.chat-date, .block-date, [class*="block-date" i], [class*="chat-date" i], [id^="bb_msg_id_"], .chat-item, [data-id*="div_ReceivedMsg"], [data-id*="div_SentMsg"], [class*="message-item" i], [class*="chat-message" i]'
     );
     if (nodes.length === 0) {
-      return { sent: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
+      return { sent: 0, cachedCount: 0, totalRows: 0, oldestDateMs: null, oldestSig: '' };
     }
 
     const handledItems = [];
@@ -4135,20 +4860,44 @@
     let oldestDateMs = null;
     let oldestSig = '';
     let blobsScheduled = 0;
+    let cachedCount = 0;
+    let extractedMessagesCount = 0;
     const bucketCounts = new Map();
     const batch = [];
 
-    const limit = Math.min(nodes.length, 320);
-    for (let i = 0; i < limit; i += 1) {
+    const maxSlice = 320;
+    let startIdx = 0;
+    let endIdx = nodes.length;
+    if (nodes.length > maxSlice) {
+      if (isBackfill) {
+        startIdx = 0;
+        endIdx = maxSlice;
+      } else {
+        startIdx = nodes.length - maxSlice;
+        endIdx = nodes.length;
+        // Seed currentDateHeader from up to 20 nodes preceding the tail slice.
+        const seedFrom = Math.max(0, startIdx - 20);
+        for (let s = seedFrom; s < startIdx; s += 1) {
+          const seedEl = nodes[s];
+          if (!seedEl || !seedEl.isConnected || !isZaloDateDividerNode(seedEl)) continue;
+          const dTxt = (seedEl.textContent || '').replace(/\s+/g, ' ').trim();
+          if (dTxt && dTxt.length <= 64 && ZALO_ARCHIVE_DATE_RE.test(dTxt)) {
+            currentDateHeader = dTxt;
+            const rough = parseZaloRoughDateMs(dTxt);
+            if (rough !== null && (oldestDateMs === null || rough < oldestDateMs)) {
+              oldestDateMs = rough;
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = startIdx; i < endIdx; i += 1) {
       const el = nodes[i];
       if (!el || !el.isConnected) continue;
 
       const cls = typeof el.className === 'string' ? el.className : '';
-      const isDateEl =
-        /\b(?:chat-date|block-date)\b/i.test(cls) ||
-        (/date/i.test(cls) && !el.id.startsWith('bb_msg_id_') && !el.querySelector('[id^="bb_msg_id_"]'));
-
-      if (isDateEl) {
+      if (isZaloDateDividerNode(el)) {
         const dTxt = (el.textContent || '').replace(/\s+/g, ' ').trim();
         if (dTxt && dTxt.length <= 64 && ZALO_ARCHIVE_DATE_RE.test(dTxt)) {
           currentDateHeader = dTxt;
@@ -4205,6 +4954,7 @@
 
       const mediaFound = extractZaloMsgImage(targetEl);
       if (!body && !mediaFound) continue;
+      extractedMessagesCount += 1;
 
       const isRecalled = ZALO_ARCHIVE_RECALLED_RE.test(body);
 
@@ -4242,6 +4992,7 @@
         oldestSig = sessionKey;
       }
       if (zaloArchiveSessionCache.get(sessionKey) === stateSig) {
+        cachedCount += 1;
         continue;
       }
       const deferredBlob = Boolean(mediaFound && mediaFound.kind === 'blob' && blobsScheduled >= 3);
@@ -4272,6 +5023,12 @@
       batch.push(msgObj);
     }
 
+    lastZaloDomStatsByThread = {
+      threadId: meta.id,
+      visibleCount: extractedMessagesCount,
+      oldestMs: oldestDateMs,
+    };
+
     if (batch.length > 0) {
       const capturedAt = Date.now();
       const tzMins = -new Date().getTimezoneOffset();
@@ -4288,16 +5045,87 @@
       }
     }
 
-    return { sent: batch.length, totalRows: nodes.length, oldestDateMs, oldestSig };
+    updateZaloArchiveHintPill();
+
+    return { sent: batch.length, cachedCount, totalRows: nodes.length, oldestDateMs, oldestSig };
   }
 
   function scheduleZaloArchiveCapture(delayMs) {
-    if (zaloArchiveCaptureTimer) return;
+    const wait = Math.max(0, Number(delayMs) || 450);
+    const dueAt = performance.now() + wait;
+    if (zaloArchiveCaptureTimer) {
+      if (dueAt >= zaloArchiveCaptureDueAt) {
+        return;
+      }
+      clearTimeout(zaloArchiveCaptureTimer);
+      zaloArchiveCaptureTimer = null;
+    }
+    zaloArchiveCaptureDueAt = dueAt;
     zaloArchiveCaptureTimer = setTimeout(() => {
       zaloArchiveCaptureTimer = null;
+      zaloArchiveCaptureDueAt = 0;
       captureZaloVisibleMessages(false);
-    }, delayMs || 450);
+    }, wait);
   }
+
+  function scheduleZaloArchiveRetries(offsetsMs, isStartup) {
+    if (zaloArchiveRetryTimer) {
+      clearTimeout(zaloArchiveRetryTimer);
+      zaloArchiveRetryTimer = null;
+    }
+    const list = Array.isArray(offsetsMs) ? offsetsMs : [800, 1800, 3500, 6000];
+    if (list.length === 0) return;
+    zaloArchiveRetryGen += 1;
+    const gen = zaloArchiveRetryGen;
+    let idx = 0;
+    let prevOffset = 0;
+
+    const runNext = () => {
+      if (gen !== zaloArchiveRetryGen || idx >= list.length) return;
+      const stepIdx = idx;
+      const targetOffset = Math.max(prevOffset, Number(list[idx]) || 0);
+      const stepDelay = Math.max(0, targetOffset - prevOffset);
+      prevOffset = targetOffset;
+      idx += 1;
+      zaloArchiveRetryTimer = setTimeout(() => {
+        zaloArchiveRetryTimer = null;
+        if (gen !== zaloArchiveRetryGen) return;
+
+        // On the very first startup tick, defer if the sidebar hasn't mounted rows yet
+        // and we only have a fallback `title:*` key so the next tick resolves the canonical ID.
+        if (isStartup && stepIdx === 0) {
+          const meta = getZaloArchiveThreadMeta();
+          const root = document.getElementById('conversationListId') || findZaloConversationListRoot();
+          const sidebarRows = root ? collectZaloConversationRows(root) : [];
+          if (meta.id && meta.id.startsWith('title:') && sidebarRows.length === 0) {
+            runNext();
+            return;
+          }
+        }
+
+        const res = captureZaloVisibleMessages(false);
+        reportZaloActiveThreadIfChanged(false);
+        // Never early-exit on the first 2 startup checkpoints so late-rendered bubbles are caught.
+        const canEarlyExit = !isStartup || stepIdx >= 2;
+        if (canEarlyExit && res.totalRows > 0 && (res.sent > 0 || res.cachedCount > 0)) {
+          return;
+        }
+        runNext();
+      }, stepDelay);
+    };
+    runNext();
+  }
+
+  window.__chathubFlushArchiveCapture = () => {
+    if (zaloArchiveCaptureTimer) {
+      clearTimeout(zaloArchiveCaptureTimer);
+      zaloArchiveCaptureTimer = null;
+      zaloArchiveCaptureDueAt = 0;
+    }
+    const res = captureZaloVisibleMessages(false);
+    reportZaloActiveThreadIfChanged(true);
+    return res;
+  };
 
   function onZaloArchivePossibleThreadSwitch() {
     setTimeout(() => {
@@ -4307,8 +5135,9 @@
           stopZaloBackfill('thread_changed');
         }
       }
-      scheduleZaloArchiveCapture(420);
-    }, 180);
+      reportZaloActiveThreadIfChanged(true);
+      scheduleZaloArchiveRetries([350, 1100, 2400]);
+    }, 140);
   }
 
   document.addEventListener(
@@ -4319,6 +5148,7 @@
       if (!(target instanceof Element)) return;
       const container = document.getElementById('messageViewContainer');
       if (!container || !container.contains(target)) return;
+      updateZaloArchiveHintPill();
       const now = performance.now();
       if (now - zaloArchiveLastScrollTs < ZALO_ARCHIVE_SCROLL_THROTTLE_MS) return;
       zaloArchiveLastScrollTs = now;
@@ -4343,6 +5173,8 @@
       clearTimeout(zaloBackfillTimer);
       zaloBackfillTimer = null;
     }
+    updateZaloBackfillPill();
+    updateZaloArchiveHintPill();
     if (wasRunning) {
       sendIpc({
         action: 'archive_backfill_status',
@@ -4386,6 +5218,8 @@
     zaloBackfillLastScrollHeight = scroller.scrollHeight;
     zaloBackfillLastOldestSig = '';
     zaloBackfillStepCount = 0;
+    hideZaloArchiveHintPill();
+    updateZaloBackfillPill();
 
     const nowMs = Date.now();
     if (scope === '3m') {
@@ -4413,6 +5247,7 @@
       zaloBackfillScanned += 1;
       zaloBackfillAdded += res.sent;
       zaloBackfillStepCount += 1;
+      updateZaloBackfillPill();
 
       if (zaloBackfillCutoffMs > 0 && res.oldestDateMs !== null && res.oldestDateMs <= zaloBackfillCutoffMs) {
         stopZaloBackfill('reached_cutoff');
@@ -4469,7 +5304,7 @@
     ensureZaloConvListObserver();
     syncUnreadCount();
     scheduleZaloDomNotifyCheck(1500);
-    scheduleZaloArchiveCapture(1600);
+    scheduleZaloArchiveRetries([800, 1800, 3500, 6000], true);
     notifyConnectionState();
     observeTitle();
     observeActivateModal();
@@ -4485,6 +5320,7 @@
     ensureZaloConvListObserver();
     syncUnreadCount();
     scheduleZaloDomNotifyCheck(1500);
+    scheduleZaloArchiveRetries([800, 1800, 3500, 6000], true);
     notifyConnectionState();
     observeTitle();
     observeActivateModal();
@@ -4498,6 +5334,7 @@
         ensureZaloConvListObserver();
         syncUnreadCount();
         scheduleZaloDomNotifyCheck(1500);
+        scheduleZaloArchiveRetries([800, 1800, 3500, 6000], true);
         notifyConnectionState();
         observeTitle();
         observeActivateModal();

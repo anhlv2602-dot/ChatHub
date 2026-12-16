@@ -133,6 +133,15 @@ pub struct ThreadSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ThreadArchiveHint {
+    pub service: String,
+    pub thread_key: String,
+    pub thread_pk: Option<i64>,
+    pub total_count: i64,
+    pub oldest_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ArchiveMessageRow {
     pub id: i64,
     pub thread_pk: i64,
@@ -437,7 +446,6 @@ impl ArchiveDb {
         media_store: &MediaStore,
     ) -> Result<ArchiveSettings, String> {
         let enabled_str = if settings.media_save_enabled { "1" } else { "0" };
-        let max_bytes_str = settings.media_max_bytes.to_string();
         self.conn
             .execute(
                 "INSERT INTO archive_settings(key, value) VALUES('media_save_enabled', ?1)
@@ -445,15 +453,21 @@ impl ArchiveDb {
                 params![enabled_str],
             )
             .map_err(|e| format!("failed saving media_save_enabled: {e}"))?;
-        self.conn
-            .execute(
-                "INSERT INTO archive_settings(key, value) VALUES('media_max_bytes', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![max_bytes_str],
-            )
-            .map_err(|e| format!("failed saving media_max_bytes: {e}"))?;
 
-        self.enforce_media_quota(media_store)?;
+        // Disabling automatic image saving keeps the previous media_max_bytes quota
+        // untouched and never evicts images that were already archived locally.
+        if settings.media_save_enabled {
+            let max_bytes_str = settings.media_max_bytes.to_string();
+            self.conn
+                .execute(
+                    "INSERT INTO archive_settings(key, value) VALUES('media_max_bytes', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![max_bytes_str],
+                )
+                .map_err(|e| format!("failed saving media_max_bytes: {e}"))?;
+
+            self.enforce_media_quota(media_store)?;
+        }
         Ok(self.get_settings())
     }
 
@@ -542,13 +556,19 @@ impl ArchiveDb {
         rows.flatten().collect()
     }
 
+    /// Resolves or creates the `threads` row for `(service, thread_key)` inside a transaction.
+    /// Returns `(thread_pk, title_fold, effective_thread_key, upgraded_from_key)`:
+    /// - When a canonical key arrives and a unique `title:*` thread exists for the same `(service, title_fold)`,
+    ///   upgrades that row in-place to the canonical key so the conversation is never split in two.
+    /// - When a fallback `title:*` key arrives and a unique canonical thread already exists for `(service, title_fold)`,
+    ///   reuses the canonical thread & key so messages deduplicate cleanly.
     fn upsert_thread_in_tx(
         tx: &rusqlite::Transaction<'_>,
         service: ServiceId,
         thread_key: &str,
         thread_title: &str,
         now_ms: i64,
-    ) -> Result<(i64, String), String> {
+    ) -> Result<(i64, String, String, Option<String>), String> {
         let svc = service.as_str();
         let tk = thread_key.trim();
         let clean_title = clean_single_line(thread_title, 128);
@@ -582,9 +602,75 @@ impl ArchiveDb {
                     )
                     .map_err(|e| format!("failed propagating thread_title_fold: {e}"))?;
                 }
-                return Ok((id, title_fold));
+                return Ok((id, title_fold, tk.to_string(), None));
             }
-            return Ok((id, old_fold));
+            return Ok((id, old_fold, tk.to_string(), None));
+        }
+
+        if !title_fold.is_empty() {
+            if !tk.starts_with("title:") {
+                let title_fallback_key = format!("title:{title_fold}");
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, thread_key, title_fold
+                         FROM threads
+                         WHERE service = ?1
+                           AND (thread_key = ?2 OR (thread_key LIKE 'title:%' AND title_fold = ?3))
+                         LIMIT 2",
+                    )
+                    .map_err(|e| format!("failed preparing title-upgrade lookup: {e}"))?;
+                let matches: Vec<(i64, String, String)> = stmt
+                    .query_map(params![svc, &title_fallback_key, &title_fold], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|e| format!("failed querying title-upgrade lookup: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("failed reading title-upgrade row: {e}"))?;
+                drop(stmt);
+
+                if matches.len() == 1 {
+                    let (id, old_key, old_fold) = &matches[0];
+                    tx.execute(
+                        "UPDATE threads
+                         SET thread_key = ?1, title = ?2, title_fold = ?3, updated_at_ms = ?4
+                         WHERE id = ?5",
+                        params![tk, &fallback_title, &title_fold, now_ms, id],
+                    )
+                    .map_err(|e| format!("failed upgrading title thread to canonical key: {e}"))?;
+                    if title_fold != *old_fold {
+                        tx.execute(
+                            "UPDATE messages SET thread_title_fold = ?1 WHERE thread_pk = ?2 AND thread_title_fold != ?1",
+                            params![&title_fold, id],
+                        )
+                        .map_err(|e| format!("failed propagating upgraded thread_title_fold: {e}"))?;
+                    }
+                    return Ok((*id, title_fold, tk.to_string(), Some(old_key.clone())));
+                }
+            } else {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, thread_key, title_fold
+                         FROM threads
+                         WHERE service = ?1
+                           AND thread_key NOT LIKE 'title:%'
+                           AND title_fold = ?2
+                         LIMIT 2",
+                    )
+                    .map_err(|e| format!("failed preparing canonical lookup for title key: {e}"))?;
+                let matches: Vec<(i64, String, String)> = stmt
+                    .query_map(params![svc, &title_fold], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|e| format!("failed querying canonical lookup for title key: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("failed reading canonical lookup row: {e}"))?;
+                drop(stmt);
+
+                if matches.len() == 1 {
+                    let (id, canonical_key, old_fold) = matches.into_iter().next().unwrap();
+                    return Ok((id, old_fold, canonical_key, None));
+                }
+            }
         }
 
         tx.execute(
@@ -594,7 +680,7 @@ impl ArchiveDb {
         )
         .map_err(|e| format!("failed inserting thread: {e}"))?;
         let id = tx.last_insert_rowid();
-        Ok((id, title_fold))
+        Ok((id, title_fold, tk.to_string(), None))
     }
 
     fn refresh_thread_summary_in_tx(
@@ -743,8 +829,32 @@ impl ArchiveDb {
             .transaction()
             .map_err(|e| format!("failed starting ingest transaction: {e}"))?;
 
-        let (thread_pk, thread_title_fold) =
+        let (thread_pk, thread_title_fold, effective_tk, upgraded_from_key) =
             Self::upsert_thread_in_tx(&tx, batch.service, tk, &batch.thread_title, now_ms)?;
+
+        // Collect candidate legacy `title:*` keys so messages initially captured before the
+        // canonical thread key resolved are migrated in-place instead of duplicated.
+        let mut legacy_keys: Vec<String> = Vec::new();
+        if let Some(ref old_k) = upgraded_from_key {
+            if old_k != &effective_tk {
+                legacy_keys.push(old_k.clone());
+            }
+        }
+        if !effective_tk.starts_with("title:") {
+            if !thread_title_fold.is_empty() {
+                let folded_k = format!("title:{thread_title_fold}");
+                if folded_k != effective_tk && !legacy_keys.contains(&folded_k) {
+                    legacy_keys.push(folded_k);
+                }
+            }
+            let lower_title = clean_single_line(&batch.thread_title, 128).to_lowercase();
+            if !lower_title.is_empty() {
+                let raw_k = format!("title:{lower_title}");
+                if raw_k != effective_tk && !legacy_keys.contains(&raw_k) {
+                    legacy_keys.push(raw_k);
+                }
+            }
+        }
 
         let mut inserted_count = 0usize;
         let mut updated_count = 0usize;
@@ -827,7 +937,7 @@ impl ArchiveDb {
 
             let dedup_key = compute_dedup_key(
                 batch.service,
-                tk,
+                &effective_tk,
                 msg.platform_msg_id.as_deref(),
                 &norm.sent_date,
                 &norm.time_cluster,
@@ -837,7 +947,7 @@ impl ArchiveDb {
                 msg.bucket_seq,
             );
 
-            let existing_row: Option<(String, Option<String>, String, bool, String)> = tx
+            let mut existing_row: Option<(String, Option<String>, String, bool, String)> = tx
                 .query_row(
                     "SELECT body, media_sha256, media_status, is_recalled, thread_title_fold
                      FROM messages WHERE dedup_key = ?1",
@@ -854,6 +964,92 @@ impl ArchiveDb {
                 )
                 .optional()
                 .map_err(|e| format!("failed probing dedup_key: {e}"))?;
+
+            // If this thread was upgraded from a fallback `title:*` key to a canonical key,
+            // locate the previously ingested row by `platform_msg_id` or legacy `dedup_key`
+            // and re-key its `dedup_key` in place so zero messages are duplicated.
+            if existing_row.is_none() && !legacy_keys.is_empty() {
+                let clean_pid = msg
+                    .platform_msg_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut migrated: Option<(i64, String, Option<String>, String, bool, String)> =
+                    None;
+
+                if let Some(pid) = clean_pid {
+                    migrated = tx
+                        .query_row(
+                            "SELECT id, body, media_sha256, media_status, is_recalled, thread_title_fold
+                             FROM messages
+                             WHERE thread_pk = ?1 AND platform_msg_id = ?2
+                             LIMIT 1",
+                            params![thread_pk, pid],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get::<_, i64>(4)? != 0,
+                                    row.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|e| format!("failed probing upgraded platform_msg_id: {e}"))?;
+                }
+
+                if migrated.is_none() {
+                    for lk in &legacy_keys {
+                        let legacy_dk = compute_dedup_key(
+                            batch.service,
+                            lk,
+                            clean_pid,
+                            &norm.sent_date,
+                            &norm.time_cluster,
+                            &sender_fold,
+                            &body_fold,
+                            media_hint,
+                            msg.bucket_seq,
+                        );
+                        migrated = tx
+                            .query_row(
+                                "SELECT id, body, media_sha256, media_status, is_recalled, thread_title_fold
+                                 FROM messages
+                                 WHERE thread_pk = ?1 AND dedup_key = ?2
+                                 LIMIT 1",
+                                params![thread_pk, &legacy_dk],
+                                |row| {
+                                    Ok((
+                                        row.get(0)?,
+                                        row.get(1)?,
+                                        row.get(2)?,
+                                        row.get(3)?,
+                                        row.get::<_, i64>(4)? != 0,
+                                        row.get(5)?,
+                                    ))
+                                },
+                            )
+                            .optional()
+                            .map_err(|e| format!("failed probing legacy dedup_key: {e}"))?;
+                        if migrated.is_some() {
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((row_id, old_body, old_sha, old_mstatus, old_recalled, old_tfold)) =
+                    migrated
+                {
+                    tx.execute(
+                        "UPDATE messages SET dedup_key = ?1 WHERE id = ?2",
+                        params![&dedup_key, row_id],
+                    )
+                    .map_err(|e| format!("failed migrating upgraded dedup_key: {e}"))?;
+                    existing_row = Some((old_body, old_sha, old_mstatus, old_recalled, old_tfold));
+                }
+            }
 
             let existing_was_expired = existing_row
                 .as_ref()
@@ -1018,7 +1214,7 @@ impl ArchiveDb {
             .transaction()
             .map_err(|e| format!("failed starting import transaction: {e}"))?;
 
-        let (thread_pk, thread_title_fold) =
+        let (thread_pk, thread_title_fold, _, _) =
             Self::upsert_thread_in_tx(&tx, service, thread_key, thread_title, now_ms)?;
 
         let mut inserted = 0usize;
@@ -1351,6 +1547,110 @@ impl ArchiveDb {
             )
             .optional()
             .map_err(|e| format!("failed reading thread summary: {e}"))
+    }
+
+    pub fn find_thread_by_key(
+        &self,
+        service: ServiceId,
+        thread_key: &str,
+    ) -> Result<Option<ThreadSummary>, String> {
+        let tk = thread_key.trim();
+        if tk.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id, service, thread_key, title, last_message_at_ms, last_preview, message_count
+                 FROM threads WHERE service = ?1 AND thread_key = ?2",
+                params![service.as_str(), tk],
+                |row| {
+                    Ok(ThreadSummary {
+                        id: row.get(0)?,
+                        service: row.get(1)?,
+                        thread_key: row.get(2)?,
+                        title: row.get(3)?,
+                        last_message_at_ms: row.get(4)?,
+                        last_preview: row.get(5)?,
+                        message_count: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("failed finding thread by key: {e}"))
+    }
+
+    pub fn find_thread_by_title(
+        &self,
+        service: ServiceId,
+        title: &str,
+    ) -> Result<Option<ThreadSummary>, String> {
+        let fold = fold_vietnamese_search_text(title);
+        if fold.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id, service, thread_key, title, last_message_at_ms, last_preview, message_count
+                 FROM threads
+                 WHERE service = ?1 AND title_fold = ?2
+                 ORDER BY message_count DESC, last_message_at_ms DESC, id DESC
+                 LIMIT 1",
+                params![service.as_str(), fold],
+                |row| {
+                    Ok(ThreadSummary {
+                        id: row.get(0)?,
+                        service: row.get(1)?,
+                        thread_key: row.get(2)?,
+                        title: row.get(3)?,
+                        last_message_at_ms: row.get(4)?,
+                        last_preview: row.get(5)?,
+                        message_count: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("failed finding thread by title: {e}"))
+    }
+
+    pub fn get_thread_archive_hint_for_pk(
+        &self,
+        service: ServiceId,
+        thread_key: &str,
+        thread_pk: i64,
+    ) -> Result<ThreadArchiveHint, String> {
+        let (total_count, oldest_ms): (i64, Option<i64>) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), MIN(sent_at_ms) FROM messages WHERE thread_pk = ?1",
+                params![thread_pk],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| format!("failed computing thread archive hint: {e}"))?;
+        Ok(ThreadArchiveHint {
+            service: service.as_str().to_string(),
+            thread_key: thread_key.trim().to_string(),
+            thread_pk: Some(thread_pk),
+            total_count,
+            oldest_ms: if total_count > 0 { oldest_ms } else { None },
+        })
+    }
+
+    pub fn get_thread_archive_hint(
+        &self,
+        service: ServiceId,
+        thread_key: &str,
+    ) -> Result<ThreadArchiveHint, String> {
+        let tk = thread_key.trim();
+        if let Some(thread) = self.find_thread_by_key(service, tk)? {
+            return self.get_thread_archive_hint_for_pk(service, tk, thread.id);
+        }
+        Ok(ThreadArchiveHint {
+            service: service.as_str().to_string(),
+            thread_key: tk.to_string(),
+            thread_pk: None,
+            total_count: 0,
+            oldest_ms: None,
+        })
     }
 
     fn map_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveMessageRow> {
@@ -2198,6 +2498,375 @@ mod tests {
 
         db.checkpoint_truncate().unwrap();
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_thread_by_key_and_archive_hint_return_counts_and_oldest_ms() {
+        let dir = temp_media_dir("hint");
+        let store = MediaStore::new(dir.clone());
+        let mut db = ArchiveDb::open_in_memory().expect("open db");
+
+        let empty_hint = db
+            .get_thread_archive_hint(ServiceId::Messenger, "/messages/t/missing")
+            .unwrap();
+        assert_eq!(empty_hint.thread_pk, None);
+        assert_eq!(empty_hint.total_count, 0);
+        assert_eq!(empty_hint.oldest_ms, None);
+        assert!(db
+            .find_thread_by_key(ServiceId::Messenger, "/messages/t/missing")
+            .unwrap()
+            .is_none());
+
+        let cap_ms = (days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600) * 1000;
+        let res = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Messenger,
+                    thread_key: "/messages/t/ducle".to_string(),
+                    thread_title: "Duc Le".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms,
+                    tz_offset_mins: 420,
+                    messages: vec![
+                        IncomingArchiveMessage {
+                            platform_msg_id: Some("m_old".to_string()),
+                            sender: "Duc Le".to_string(),
+                            is_outgoing: false,
+                            body: "Tin cũ hôm qua".to_string(),
+                            raw_date_header: Some("10/06/2026".to_string()),
+                            raw_time_label: Some("08:30".to_string()),
+                            bucket_seq: 0,
+                            media_url: None,
+                            media_base64: None,
+                            is_recalled: false,
+                        },
+                        IncomingArchiveMessage {
+                            platform_msg_id: Some("m_new".to_string()),
+                            sender: "Bạn".to_string(),
+                            is_outgoing: true,
+                            body: "Tin mới hôm nay".to_string(),
+                            raw_date_header: Some("15/06/2026".to_string()),
+                            raw_time_label: Some("14:00".to_string()),
+                            bucket_seq: 0,
+                            media_url: None,
+                            media_base64: None,
+                            is_recalled: false,
+                        },
+                    ],
+                },
+                &store,
+            )
+            .unwrap();
+        let expected_pk = res.thread_pk.expect("thread_pk");
+
+        let found = db
+            .find_thread_by_key(ServiceId::Messenger, "/messages/t/ducle")
+            .unwrap()
+            .expect("thread by key");
+        assert_eq!(found.id, expected_pk);
+        assert_eq!(found.title, "Duc Le");
+        assert_eq!(found.message_count, 2);
+
+        let hint = db
+            .get_thread_archive_hint(ServiceId::Messenger, "/messages/t/ducle")
+            .unwrap();
+        assert_eq!(hint.thread_pk, Some(expected_pk));
+        assert_eq!(hint.total_count, 2);
+        let oldest = hint.oldest_ms.expect("oldest_ms");
+        let msgs = db.list_messages(expected_pk, 10, None, None).unwrap().messages;
+        assert_eq!(oldest, msgs[0].sent_at_ms);
+        assert!(oldest < msgs[1].sent_at_ms);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabling_media_save_preserves_media_max_bytes_and_existing_images() {
+        let dir = temp_media_dir("disable_media");
+        let store = MediaStore::new(dir.clone());
+        let mut db = ArchiveDb::open_in_memory().expect("open db");
+
+        let img = store.store_bytes(&sample_png(120, 120, 600)).unwrap();
+        let url1 = "https://f48-zpg-r.zdn.vn/photo-keep.png";
+        let res = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Zalo,
+                    thread_key: "conv_tv".to_string(),
+                    thread_title: "Thúy Vy".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: 1_700_000_000_000,
+                    tz_offset_mins: 420,
+                    messages: vec![IncomingArchiveMessage {
+                        platform_msg_id: Some("bb_msg_id_1".to_string()),
+                        sender: "Thúy Vy".to_string(),
+                        is_outgoing: false,
+                        body: "Gửi ảnh".to_string(),
+                        raw_date_header: None,
+                        raw_time_label: Some("09:00".to_string()),
+                        bucket_seq: 0,
+                        media_url: Some(url1.to_string()),
+                        media_base64: None,
+                        is_recalled: false,
+                    }],
+                },
+                &store,
+            )
+            .unwrap();
+        let tpk = res.thread_pk.unwrap();
+        db.attach_downloaded_media(ServiceId::Zalo, url1, &img, &store)
+            .unwrap();
+
+        let before = db.get_settings();
+        assert!(before.media_save_enabled);
+        assert_eq!(before.media_max_bytes, DEFAULT_MEDIA_MAX_BYTES);
+
+        // Turn off automatic image saving (even if caller passes 0 for media_max_bytes).
+        let after = db
+            .update_settings(
+                &ArchiveSettings {
+                    media_save_enabled: false,
+                    media_max_bytes: 0,
+                },
+                &store,
+            )
+            .unwrap();
+        assert!(!after.media_save_enabled);
+        assert_eq!(
+            after.media_max_bytes, DEFAULT_MEDIA_MAX_BYTES,
+            "media_max_bytes must be preserved when media_save_enabled is turned off"
+        );
+        assert!(
+            store.resolve_safe_rel_path(&img.rel_path).is_some(),
+            "previously archived image must NOT be deleted when disabling auto media save"
+        );
+
+        // New incoming image should not queue download while disabled.
+        let new_res = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Zalo,
+                    thread_key: "conv_tv".to_string(),
+                    thread_title: "Thúy Vy".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: 1_700_000_060_000,
+                    tz_offset_mins: 420,
+                    messages: vec![IncomingArchiveMessage {
+                        platform_msg_id: Some("bb_msg_id_2".to_string()),
+                        sender: "Thúy Vy".to_string(),
+                        is_outgoing: false,
+                        body: "Ảnh mới".to_string(),
+                        raw_date_header: None,
+                        raw_time_label: Some("09:01".to_string()),
+                        bucket_seq: 0,
+                        media_url: Some("https://f48-zpg-r.zdn.vn/photo-new.png".to_string()),
+                        media_base64: None,
+                        is_recalled: false,
+                    }],
+                },
+                &store,
+            )
+            .unwrap();
+        assert!(new_res.pending_media.is_empty());
+
+        let msgs = db.list_messages(tpk, 10, None, None).unwrap().messages;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].media_status, "stored");
+        assert_eq!(msgs[0].media_sha256.as_deref(), Some(img.sha256.as_str()));
+        assert_eq!(msgs[1].media_status, "disabled");
+        assert!(msgs[1].media_sha256.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_title_fallback_thread_to_canonical_key_without_splitting_or_duplicating() {
+        let dir = temp_media_dir("upgrade_title");
+        let store = MediaStore::new(dir.clone());
+        let mut db = ArchiveDb::open_in_memory().expect("open db");
+
+        let cap_ms = (days_from_civil(2026, 6, 15) * 86_400 + 8 * 3600) * 1000;
+
+        // 1. Initial capture arrives with fallback `title:duc le` before canonical link resolved
+        let first_msgs = vec![
+            IncomingArchiveMessage {
+                platform_msg_id: Some("mid.1001".to_string()),
+                sender: "Duc Le".to_string(),
+                is_outgoing: false,
+                body: "Chào anh, gửi anh tài liệu".to_string(),
+                raw_date_header: Some("15/06/2026".to_string()),
+                raw_time_label: Some("10:00".to_string()),
+                bucket_seq: 0,
+                media_url: None,
+                media_base64: None,
+                is_recalled: false,
+            },
+            IncomingArchiveMessage {
+                platform_msg_id: None,
+                sender: "Bạn".to_string(),
+                is_outgoing: true,
+                body: "Ok".to_string(),
+                raw_date_header: Some("15/06/2026".to_string()),
+                raw_time_label: Some("10:01".to_string()),
+                bucket_seq: 0,
+                media_url: None,
+                media_base64: None,
+                is_recalled: false,
+            },
+            IncomingArchiveMessage {
+                platform_msg_id: None,
+                sender: "Bạn".to_string(),
+                is_outgoing: true,
+                body: "Ok".to_string(),
+                raw_date_header: Some("15/06/2026".to_string()),
+                raw_time_label: Some("10:01".to_string()),
+                bucket_seq: 1,
+                media_url: None,
+                media_base64: None,
+                is_recalled: false,
+            },
+        ];
+
+        let r1 = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Messenger,
+                    thread_key: "title:duc le".to_string(),
+                    thread_title: "Duc Le".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms,
+                    tz_offset_mins: 420,
+                    messages: first_msgs.clone(),
+                },
+                &store,
+            )
+            .unwrap();
+        assert_eq!(r1.inserted_count, 3);
+        let pk1 = r1.thread_pk.unwrap();
+
+        // 2. Next capture resolves canonical `/messages/e2ee/t/1000123` with same 3 messages + 1 new
+        let mut second_msgs = first_msgs.clone();
+        second_msgs.push(IncomingArchiveMessage {
+            platform_msg_id: Some("mid.1004".to_string()),
+            sender: "Duc Le".to_string(),
+            is_outgoing: false,
+            body: "Hẹn gặp chiều nay nhé".to_string(),
+            raw_date_header: Some("15/06/2026".to_string()),
+            raw_time_label: Some("10:05".to_string()),
+            bucket_seq: 0,
+            media_url: None,
+            media_base64: None,
+            is_recalled: false,
+        });
+        let r2 = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Messenger,
+                    thread_key: "/messages/e2ee/t/1000123".to_string(),
+                    thread_title: "Duc Le".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms + 300_000,
+                    tz_offset_mins: 420,
+                    messages: second_msgs,
+                },
+                &store,
+            )
+            .unwrap();
+        assert_eq!(r2.thread_pk, Some(pk1), "must upgrade existing thread in-place");
+        assert_eq!(r2.inserted_count, 1, "only the 1 brand-new message should be inserted");
+
+        let threads = db.list_threads(Some(ServiceId::Messenger), None, 20, 0).unwrap();
+        assert_eq!(threads.len(), 1, "must NOT split into 2 threads");
+        assert_eq!(threads[0].thread_key, "/messages/e2ee/t/1000123");
+        assert_eq!(threads[0].message_count, 4);
+
+        // 3. Subsequent transient fallback `title:duc le` reuses canonical thread without duplicating
+        let r3 = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Messenger,
+                    thread_key: "title:duc le".to_string(),
+                    thread_title: "Duc Le".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms + 360_000,
+                    tz_offset_mins: 420,
+                    messages: vec![
+                        first_msgs[0].clone(),
+                        IncomingArchiveMessage {
+                            platform_msg_id: None,
+                            sender: "Bạn".to_string(),
+                            is_outgoing: true,
+                            body: "Đã nhận".to_string(),
+                            raw_date_header: Some("15/06/2026".to_string()),
+                            raw_time_label: Some("10:06".to_string()),
+                            bucket_seq: 0,
+                            media_url: None,
+                            media_base64: None,
+                            is_recalled: false,
+                        },
+                    ],
+                },
+                &store,
+            )
+            .unwrap();
+        assert_eq!(r3.thread_pk, Some(pk1));
+        assert_eq!(r3.inserted_count, 1);
+
+        let threads_after = db.list_threads(Some(ServiceId::Messenger), None, 20, 0).unwrap();
+        assert_eq!(threads_after.len(), 1);
+        assert_eq!(threads_after[0].thread_key, "/messages/e2ee/t/1000123");
+        assert_eq!(threads_after[0].message_count, 5);
+
+        // 4. Vietnamese accented title key (`title:thúy vy`) -> canonical Zalo key (`conv_tv_99`)
+        let z_msg = IncomingArchiveMessage {
+            platform_msg_id: None,
+            sender: "Thúy Vy".to_string(),
+            is_outgoing: false,
+            body: "Báo giá tháng 12".to_string(),
+            raw_date_header: Some("15/06/2026".to_string()),
+            raw_time_label: Some("11:00".to_string()),
+            bucket_seq: 0,
+            media_url: None,
+            media_base64: None,
+            is_recalled: false,
+        };
+        let z1 = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Zalo,
+                    thread_key: "title:thúy vy".to_string(),
+                    thread_title: "Thúy Vy".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms,
+                    tz_offset_mins: 420,
+                    messages: vec![z_msg.clone()],
+                },
+                &store,
+            )
+            .unwrap();
+        let z2 = db
+            .ingest_batch(
+                &IncomingArchiveBatch {
+                    service: ServiceId::Zalo,
+                    thread_key: "conv_tv_99".to_string(),
+                    thread_title: "Thúy Vy".to_string(),
+                    is_backfill: false,
+                    captured_at_ms: cap_ms + 60_000,
+                    tz_offset_mins: 420,
+                    messages: vec![z_msg],
+                },
+                &store,
+            )
+            .unwrap();
+        assert_eq!(z2.thread_pk, z1.thread_pk);
+        assert_eq!(z2.inserted_count, 0);
+        let z_threads = db.list_threads(Some(ServiceId::Zalo), None, 20, 0).unwrap();
+        assert_eq!(z_threads.len(), 1);
+        assert_eq!(z_threads[0].thread_key, "conv_tv_99");
+        assert_eq!(z_threads[0].message_count, 1);
+
+        db.check_fts_integrity().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

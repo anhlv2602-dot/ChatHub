@@ -264,21 +264,6 @@
       transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
     }
 
-    .sync-dot {
-      position: absolute;
-      top: 4px;
-      right: 4px;
-      width: 6px;
-      height: 6px;
-      border-radius: 999px;
-      background: var(--focus-ring);
-      box-shadow: 0 0 0 1.5px var(--bar-bg);
-    }
-
-    .sync-dot[hidden] {
-      display: none;
-    }
-
     .tool-btn[hidden] {
       display: none;
     }
@@ -393,21 +378,6 @@
 
     <div class="actions" data-drag="true">
       <button
-        id="btn-archive"
-        class="tool-btn"
-        type="button"
-        aria-label="Kho lưu trữ tin nhắn (⌘⇧H)"
-        title="Kho lưu trữ tin nhắn (⌘⇧H)"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="5" rx="1.5"/>
-          <path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/>
-          <line x1="10" y1="13" x2="14" y2="13"/>
-        </svg>
-        <span id="archive-sync-dot" class="sync-dot" hidden aria-hidden="true"></span>
-      </button>
-
-      <button
         id="btn-zalo-rail"
         class="tool-btn"
         type="button"
@@ -504,8 +474,6 @@
       const badgeZalo = document.getElementById('badge-zalo');
       const offlineMessenger = document.getElementById('offline-messenger');
       const offlineZalo = document.getElementById('offline-zalo');
-      const btnArchive = document.getElementById('btn-archive');
-      const archiveSyncDot = document.getElementById('archive-sync-dot');
       const btnZaloRail = document.getElementById('btn-zalo-rail');
       const btnInfoPanel = document.getElementById('btn-info-panel');
       const btnReload = document.getElementById('btn-reload');
@@ -602,10 +570,6 @@
       bindInstantTabButton(btnMessenger, 'messenger');
       bindInstantTabButton(btnZalo, 'zalo');
 
-      btnArchive.addEventListener('click', () => {
-        sendIpc({ action: 'open_archive' });
-      });
-
       btnZaloRail.addEventListener('click', () => {
         sendIpc({ action: 'toggle_zalo_rail', service: 'zalo' });
       });
@@ -665,14 +629,6 @@
 
         offlineMessenger.hidden = !state.messengerOffline;
         offlineZalo.hidden = !state.zaloOffline;
-
-        const syncing = Boolean(state.archiveBackfilling);
-        archiveSyncDot.hidden = !syncing;
-        const archiveLabel = syncing
-          ? 'Kho lưu trữ — Đang đồng bộ lịch sử chat (⌘⇧H)'
-          : 'Kho lưu trữ tin nhắn (⌘⇧H)';
-        btnArchive.setAttribute('aria-label', archiveLabel);
-        btnArchive.title = archiveLabel;
       };
     })();
   </script>
