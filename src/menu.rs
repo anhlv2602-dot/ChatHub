@@ -12,6 +12,8 @@ use crate::unified::ViewTab;
 pub enum MenuAction {
     ToggleVisible,
     SwitchTab(ViewTab),
+    OpenArchive,
+    SyncActiveChatHistory,
     GoHome,
     Reload,
     ToggleInfoPanel,
@@ -41,6 +43,10 @@ fn cmd_accel(code: Code) -> Option<Accelerator> {
 
 fn cmd_shift_accel(code: Code) -> Option<Accelerator> {
     Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, code))
+}
+
+fn cmd_alt_accel(code: Code) -> Option<Accelerator> {
+    Some(Accelerator::new(Modifiers::META | Modifiers::ALT, code))
 }
 
 pub fn build_menus(notifications_enabled: bool) -> AppMenus {
@@ -156,10 +162,16 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
     let nav_unified = MenuItem::new("Tất cả (Hộp thư chung)", true, cmd_accel(Code::Digit1));
     let nav_messenger = MenuItem::new("Messenger", true, cmd_accel(Code::Digit2));
     let nav_zalo = MenuItem::new("Zalo", true, cmd_accel(Code::Digit3));
+    let nav_open_archive = MenuItem::new(
+        "Kho lưu trữ tin nhắn...",
+        true,
+        cmd_shift_accel(Code::KeyH),
+    );
+    let nav_sync_chat = MenuItem::new("Đồng bộ lịch sử đoạn chat này", true, None);
     let nav_home = MenuItem::new(
         "Trang chính tab hiện tại",
         true,
-        cmd_shift_accel(Code::KeyH),
+        cmd_alt_accel(Code::KeyH),
     );
     let nav_back = MenuItem::new("Quay lại", true, cmd_accel(Code::BracketLeft));
     let nav_forward = MenuItem::new("Đi tiếp", true, cmd_accel(Code::BracketRight));
@@ -172,6 +184,11 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
         MenuAction::SwitchTab(ViewTab::Messenger),
     );
     actions.insert(nav_zalo.id().clone(), MenuAction::SwitchTab(ViewTab::Zalo));
+    actions.insert(nav_open_archive.id().clone(), MenuAction::OpenArchive);
+    actions.insert(
+        nav_sync_chat.id().clone(),
+        MenuAction::SyncActiveChatHistory,
+    );
     actions.insert(nav_home.id().clone(), MenuAction::GoHome);
     actions.insert(nav_back.id().clone(), MenuAction::GoBack);
     actions.insert(nav_forward.id().clone(), MenuAction::GoForward);
@@ -183,6 +200,9 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
             &nav_unified,
             &nav_messenger,
             &nav_zalo,
+            &PredefinedMenuItem::separator(),
+            &nav_open_archive,
+            &nav_sync_chat,
             &PredefinedMenuItem::separator(),
             &nav_home,
             &PredefinedMenuItem::separator(),
@@ -223,6 +243,7 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
     let tray_unified = MenuItem::new("Mở Tất cả (Hộp thư chung)", true, None);
     let tray_messenger = MenuItem::new("Mở Messenger", true, None);
     let tray_zalo = MenuItem::new("Mở Zalo", true, None);
+    let tray_archive = MenuItem::new("Kho lưu trữ tin nhắn...", true, None);
     let tray_reload = MenuItem::new("Tải lại tab hiện tại", true, None);
     let tray_notifications_item =
         CheckMenuItem::new("Thông báo tin nhắn", true, notifications_enabled, None);
@@ -243,6 +264,7 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
         tray_zalo.id().clone(),
         MenuAction::SwitchTab(ViewTab::Zalo),
     );
+    actions.insert(tray_archive.id().clone(), MenuAction::OpenArchive);
     actions.insert(tray_reload.id().clone(), MenuAction::Reload);
     actions.insert(
         tray_notifications_item.id().clone(),
@@ -265,6 +287,7 @@ pub fn build_menus(notifications_enabled: bool) -> AppMenus {
             &tray_unified,
             &tray_messenger,
             &tray_zalo,
+            &tray_archive,
             &tray_reload,
             &PredefinedMenuItem::separator(),
             &tray_notifications_item,

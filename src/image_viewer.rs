@@ -553,6 +553,55 @@ pub fn validate_and_finalize_downloaded_preview(
     validate_and_finalize_downloaded_preview_in_dir(&dir, tmp_path, new_hex_id)
 }
 
+/// Copies a validated local image file (e.g., from `archive_media/`) into `dir` under a fresh
+/// preview ID so closing the floating Image Viewer never removes the archived original.
+pub fn copy_validated_file_to_preview_cache_in_dir(
+    dir: &Path,
+    src_path: &Path,
+    new_hex_id: &str,
+) -> Result<ValidatedPreviewImage, String> {
+    if !is_valid_image_id(new_hex_id) {
+        return Err("invalid preview token".to_string());
+    }
+    let meta = fs::metadata(src_path).map_err(|e| format!("source image missing: {e}"))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HTTP_IMAGE_BYTES as u64 {
+        return Err("source image size out of bounds".to_string());
+    }
+
+    let mut header = Vec::new();
+    let file = File::open(src_path).map_err(|e| format!("failed to open source image: {e}"))?;
+    file.take(HEADER_SNIFF_BYTES as u64)
+        .read_to_end(&mut header)
+        .map_err(|e| format!("failed to read source image header: {e}"))?;
+
+    let format = detect_image_format(&header)
+        .ok_or_else(|| "source payload failed image magic-byte validation".to_string())?;
+    let dims = extract_image_dimensions(&header, format);
+
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create preview cache dir: {e}"))?;
+    set_unix_mode(dir, 0o700);
+
+    let final_path = dir.join(format!("{new_hex_id}.{}", format.extension()));
+    fs::copy(src_path, &final_path).map_err(|e| format!("failed to copy preview image: {e}"))?;
+    set_unix_mode(&final_path, 0o600);
+
+    Ok(ValidatedPreviewImage {
+        image_id: new_hex_id.to_string(),
+        file_path: final_path,
+        format,
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
+    })
+}
+
+pub fn copy_validated_file_to_preview_cache(
+    src_path: &Path,
+    new_hex_id: &str,
+) -> Result<ValidatedPreviewImage, String> {
+    let dir = ensure_preview_cache_dir()?;
+    copy_validated_file_to_preview_cache_in_dir(&dir, src_path, new_hex_id)
+}
+
 fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(status)

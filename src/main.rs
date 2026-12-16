@@ -1,3 +1,4 @@
+mod archive;
 mod dock;
 mod image_viewer;
 mod menu;
@@ -8,7 +9,7 @@ mod url_guard;
 mod webview_mac;
 mod window_state;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,16 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, WindowBuilderExt
 #[cfg(target_os = "macos")]
 use wry::WebViewBuilderExtDarwin;
 
+use archive::db::{
+    ArchiveSettings, IncomingArchiveBatch, IncomingArchiveMessage, SearchQuery, MAX_BATCH_MESSAGES,
+};
+use archive::export::{ExportFormat, ExportScope};
+use archive::media::is_valid_sha256_hex;
+use archive::{
+    build_archive_protocol_response, is_archive_ipc_origin_allowed, ArchiveCommand, ArchiveEvent,
+    ArchiveMediaQueue, ArchiveWorkerHandle, ARCHIVE_PROTOCOL_SCHEME, ARCHIVE_VIEWER_URL,
+    MAX_ARCHIVE_VIEWER_IPC_BODY_BYTES,
+};
 use image_viewer::{
     allocate_preview_temp_path, build_protocol_response, clamp_position_to_monitor,
     cleanup_preview_cache_dir, compute_initial_or_cascade_position, compute_viewer_window_size,
@@ -58,8 +69,9 @@ use url_guard::{
 use webview_mac::{
     clear_service_data_and_then, configure_unified_titlebar, install_mac_delegates,
     install_wake_observer, is_nsapp_hidden, prevent_app_nap, release_download_destination,
-    reserve_download_destination, start_download_url, start_preview_download_url, unhide_nsapp,
-    PreviewDownloadResult, ServiceWebViewHandles,
+    reserve_download_destination, start_archive_media_download_url, start_download_url,
+    start_preview_download_url, unhide_nsapp, ArchiveMediaDownloadResult, PreviewDownloadResult,
+    ServiceWebViewHandles,
 };
 use window_state::{
     capture_normal_bounds, load_window_state, save_window_state, WindowBounds, MIN_HEIGHT,
@@ -79,6 +91,8 @@ const MAX_CRASH_RELOADS_PER_WINDOW: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(30);
 const MAX_IPC_BODY_BYTES: usize = 29 * 1024 * 1024;
 const MAX_VIEWER_IPC_BODY_BYTES: usize = 8 * 1024;
+const ARCHIVE_MIN_WIDTH: f64 = 720.0;
+const ARCHIVE_MIN_HEIGHT: f64 = 520.0;
 
 const SAFARI_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15";
@@ -88,6 +102,7 @@ const TOPBAR_HTML_TEMPLATE: &str = include_str!("topbar.html");
 const UNIFIED_HTML_TEMPLATE: &str = include_str!("unified.html");
 const OFFLINE_HTML_TEMPLATE: &str = include_str!("offline.html");
 const IMAGE_VIEWER_HTML_TEMPLATE: &str = include_str!("image_viewer.html");
+const ARCHIVE_VIEWER_HTML_TEMPLATE: &str = include_str!("archive_viewer.html");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/trayTemplate@2x.png");
 
 #[derive(Debug, Clone)]
@@ -123,6 +138,7 @@ enum UserEvent {
     },
     Navigate(ServiceId, String),
     DownloadUrl(ServiceId, String),
+    UserDownloadStarted,
     DownloadCompleted {
         service: ServiceId,
         filename: Option<String>,
@@ -165,6 +181,19 @@ enum UserEvent {
     ImageViewerOpenPreviewApp(WindowId),
     ImageViewerClose(WindowId),
     ImageViewerDimensions(WindowId, u32, u32),
+    OpenArchive,
+    ArchiveMessagesBatch(IncomingArchiveBatch),
+    ArchiveBackfillStatus {
+        service: ServiceId,
+        thread_id: String,
+        added: usize,
+        scanned: usize,
+        done: bool,
+        reason: String,
+    },
+    ArchiveMediaDownloadCompleted(ArchiveMediaDownloadResult),
+    ArchiveWorkerEvent(Box<ArchiveEvent>),
+    ArchiveViewerIpc(Box<ArchiveViewerIpcMessage>),
     MenuAction(MenuAction),
     TrayToggle,
     SystemWake,
@@ -194,6 +223,50 @@ struct IpcMessage {
     active_thread_id: Option<String>,
     active_thread_title: Option<String>,
     query: Option<String>,
+    thread_title: Option<String>,
+    is_backfill: Option<bool>,
+    captured_at_ms: Option<i64>,
+    tz_offset_mins: Option<i32>,
+    messages: Option<Vec<IncomingArchiveMessage>>,
+    added: Option<usize>,
+    scanned: Option<usize>,
+    done: Option<bool>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ArchiveViewerIpcMessage {
+    token: String,
+    action: String,
+    request_id: Option<u64>,
+    service: Option<String>,
+    filter_text: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    thread_pk: Option<i64>,
+    before_id: Option<i64>,
+    around_id: Option<i64>,
+    query: Option<String>,
+    has_media: Option<bool>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    sha256: Option<String>,
+    title: Option<String>,
+    scope: Option<String>,
+    format: Option<String>,
+    tz_offset_mins: Option<i32>,
+    media_save_enabled: Option<bool>,
+    media_max_bytes: Option<u64>,
+    thread_key: Option<String>,
+    blocked: Option<bool>,
+}
+
+struct ArchiveViewerRuntime {
+    window: Window,
+    webview: WebView,
+    ready: bool,
+    prepend_req_ids: HashSet<u64>,
+    append_search_req_ids: HashSet<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +322,7 @@ struct ServiceRuntime {
     is_logging_out: bool,
     overlay_yielded: bool,
     sidebar_collapsed: bool,
+    archive_backfilling: bool,
     crash_timestamps: Vec<Instant>,
 }
 
@@ -260,6 +334,7 @@ struct TopbarUiState {
     zalo_unread: u32,
     messenger_offline: bool,
     zalo_offline: bool,
+    archive_backfilling: bool,
 }
 
 impl TopbarUiState {
@@ -276,6 +351,7 @@ impl TopbarUiState {
             zalo_unread: zalo.unread_count,
             messenger_offline: messenger.is_offline_page || !messenger.is_online,
             zalo_offline: zalo.is_offline_page || !zalo.is_online,
+            archive_backfilling: messenger.archive_backfilling || zalo.archive_backfilling,
         }
     }
 }
@@ -447,7 +523,9 @@ fn is_ipc_origin_allowed(service: ServiceId, action: &str, uri: &str) -> bool {
         | "threads_snapshot"
         | "overlay_yield"
         | "notify"
-        | "open_image_preview" => is_service_trusted_origin(service, uri),
+        | "open_image_preview"
+        | "archive_messages_batch"
+        | "archive_backfill_status" => is_service_trusted_origin(service, uri),
         "sidebar_width" => {
             service == ServiceId::Messenger && is_service_trusted_origin(service, uri)
         }
@@ -508,6 +586,7 @@ fn build_service_runtime(
     let new_win_proxy = proxy.clone();
     let load_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
+    let dl_start_proxy = proxy.clone();
     let dl_complete_proxy = proxy.clone();
     let expected_token = ipc_token.to_string();
     let download_names: DownloadQueueMap = Arc::new(Mutex::new(HashMap::new()));
@@ -597,6 +676,7 @@ fn build_service_runtime(
                     .push_back((file_label, safe_dest.clone()));
             }
             *path = safe_dest;
+            let _ = dl_start_proxy.send_event(UserEvent::UserDownloadStarted);
             true
         })
         .with_download_completed_handler(move |url, completed_path, success| {
@@ -749,6 +829,43 @@ fn build_service_runtime(
                             }
                         }
                     }
+                    "archive_messages_batch" => {
+                        let thread_key = msg.thread_id.unwrap_or_default().trim().to_string();
+                        let mut messages = msg.messages.unwrap_or_default();
+                        if !thread_key.is_empty() && !messages.is_empty() {
+                            if messages.len() > MAX_BATCH_MESSAGES {
+                                messages.truncate(MAX_BATCH_MESSAGES);
+                            }
+                            if debug_log_enabled() {
+                                eprintln!(
+                                    "[chathub:{service:?}] ARCHIVE_BATCH count={} backfill={}",
+                                    messages.len(),
+                                    msg.is_backfill.unwrap_or(false)
+                                );
+                            }
+                            let _ = ipc_proxy.send_event(UserEvent::ArchiveMessagesBatch(
+                                IncomingArchiveBatch {
+                                    service,
+                                    thread_key,
+                                    thread_title: msg.thread_title.unwrap_or_default(),
+                                    is_backfill: msg.is_backfill.unwrap_or(false),
+                                    captured_at_ms: msg.captured_at_ms.unwrap_or(0),
+                                    tz_offset_mins: msg.tz_offset_mins.unwrap_or(0),
+                                    messages,
+                                },
+                            ));
+                        }
+                    }
+                    "archive_backfill_status" => {
+                        let _ = ipc_proxy.send_event(UserEvent::ArchiveBackfillStatus {
+                            service,
+                            thread_id: msg.thread_id.unwrap_or_default(),
+                            added: msg.added.unwrap_or(0),
+                            scanned: msg.scanned.unwrap_or(0),
+                            done: msg.done.unwrap_or(false),
+                            reason: msg.reason.unwrap_or_default(),
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -770,6 +887,7 @@ fn build_service_runtime(
     let fail_proxy = proxy.clone();
     let mac_dl_proxy = proxy.clone();
     let mac_preview_proxy = proxy.clone();
+    let mac_archive_media_proxy = proxy.clone();
     let mac_handles = install_mac_delegates(
         &webview,
         service,
@@ -789,6 +907,10 @@ fn build_service_runtime(
         Box::new(move |result| {
             let _ = mac_preview_proxy.send_event(UserEvent::PreviewDownloadCompleted(result));
         }),
+        Box::new(move |result| {
+            let _ = mac_archive_media_proxy
+                .send_event(UserEvent::ArchiveMediaDownloadCompleted(result));
+        }),
     );
 
     Ok(ServiceRuntime {
@@ -806,6 +928,7 @@ fn build_service_runtime(
         is_logging_out: false,
         overlay_yielded: false,
         sidebar_collapsed: false,
+        archive_backfilling: false,
         crash_timestamps: Vec::new(),
     })
 }
@@ -824,13 +947,14 @@ fn sync_topbar_ui(
         return;
     }
     let script = format!(
-        "window.__chathubUpdateState && window.__chathubUpdateState({{activeTab:{:?},activeService:{:?},messengerUnread:{},zaloUnread:{},messengerOffline:{},zaloOffline:{}}});",
+        "window.__chathubUpdateState && window.__chathubUpdateState({{activeTab:{:?},activeService:{:?},messengerUnread:{},zaloUnread:{},messengerOffline:{},zaloOffline:{},archiveBackfilling:{}}});",
         next.active_tab.as_str(),
         next.active_service.as_str(),
         next.messenger_unread,
         next.zalo_unread,
         next.messenger_offline,
         next.zalo_offline,
+        next.archive_backfilling,
     );
     let _ = topbar_webview.evaluate_script(&script);
 }
@@ -1509,7 +1633,206 @@ impl ImageViewerStore {
     }
 }
 
-fn run_smoke_test_guards() -> bool {
+fn escape_json_for_js_script(json: &str) -> String {
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn eval_archive_viewer_event(viewer: &ArchiveViewerRuntime, payload: &serde_json::Value) {
+    if !viewer.ready {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(payload) {
+        let safe_json = escape_json_for_js_script(&json);
+        let script = format!(
+            "window.__chathubArchiveReceive && window.__chathubArchiveReceive({safe_json});"
+        );
+        let _ = viewer.webview.evaluate_script(&script);
+    }
+}
+
+fn sync_service_archive_config(rt: &ServiceRuntime, media_enabled: bool, excluded: &[String]) {
+    if rt.deferred_load || rt.is_offline_page {
+        return;
+    }
+    let payload = serde_json::json!({
+        "mediaEnabled": media_enabled,
+        "excludedThreadKeys": excluded,
+    });
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let safe_json = escape_json_for_js_script(&json);
+        let script = format!(
+            "window.__chathubSetArchiveConfig && window.__chathubSetArchiveConfig({safe_json});"
+        );
+        let _ = rt.webview.evaluate_script(&script);
+    }
+}
+
+fn dispatch_pending_archive_media(
+    queue: &mut ArchiveMediaQueue,
+    worker: &ArchiveWorkerHandle,
+    messenger: &ServiceRuntime,
+    zalo: &ServiceRuntime,
+) {
+    while let Some(job) = queue.pop_next_dispatchable() {
+        let rt = match job.service {
+            ServiceId::Messenger => messenger,
+            ServiceId::Zalo => zalo,
+        };
+        if rt.deferred_load || rt.is_offline_page || rt.is_logging_out {
+            queue.complete_job(job.job_id);
+            continue;
+        }
+        let nonce = generate_ipc_token();
+        let Ok(dest_tmp) = worker.media_store().allocate_temp_path(job.job_id, &nonce) else {
+            queue.complete_job(job.job_id);
+            continue;
+        };
+        let started = start_archive_media_download_url(
+            &rt.webview,
+            rt.mac_handles.as_ref(),
+            job.job_id,
+            job.service,
+            &job.url,
+            dest_tmp.clone(),
+        );
+        if !started {
+            let _ = std::fs::remove_file(&dest_tmp);
+            queue.complete_job(job.job_id);
+            worker.send(ArchiveCommand::MarkMediaDownloadFailed {
+                service: job.service,
+                url: job.url,
+            });
+        }
+    }
+}
+
+fn open_or_focus_archive_viewer(
+    archive_viewer: &mut Option<ArchiveViewerRuntime>,
+    archive_viewer_html: &str,
+    archive_ipc_token: &str,
+    media_store: &archive::media::MediaStore,
+    event_loop_target: &EventLoopWindowTarget<UserEvent>,
+    main_window: &Window,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if let Some(ref rt) = archive_viewer {
+        if rt.window.is_minimized() {
+            rt.window.set_minimized(false);
+        }
+        rt.window.set_visible(true);
+        rt.window.set_focus();
+        let _ = rt.webview.focus();
+        return;
+    }
+
+    let (mon_rect, main_bounds) = main_window_monitor_and_bounds(main_window);
+    let win_size = LogicalSize::new(1040.0, 700.0);
+    let win_pos = compute_initial_or_cascade_position(win_size, main_bounds, None, mon_rect);
+
+    let Ok(win) = WindowBuilder::new()
+        .with_title("Kho Lưu Trữ Tin Nhắn — ChatHub")
+        .with_inner_size(win_size)
+        .with_min_inner_size(LogicalSize::new(ARCHIVE_MIN_WIDTH, ARCHIVE_MIN_HEIGHT))
+        .with_position(win_pos)
+        .with_visible(true)
+        .build(event_loop_target)
+    else {
+        return;
+    };
+
+    let proto_html = archive_viewer_html.to_string();
+    let proto_media = media_store.clone();
+    let ipc_proxy = proxy.clone();
+    let expected_token = archive_ipc_token.to_string();
+
+    let Ok(wv) = WebViewBuilder::new()
+        .with_incognito(true)
+        .with_accept_first_mouse(true)
+        .with_custom_protocol(
+            ARCHIVE_PROTOCOL_SCHEME.to_string(),
+            move |_webview_id, request| {
+                build_archive_protocol_response(
+                    request.uri().host(),
+                    request.uri().path(),
+                    &proto_html,
+                    &proto_media,
+                )
+            },
+        )
+        .with_url(ARCHIVE_VIEWER_URL)
+        .with_navigation_handler(|url| is_archive_ipc_origin_allowed(&url))
+        .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+        .with_ipc_handler(move |req| {
+            if req.body().len() > MAX_ARCHIVE_VIEWER_IPC_BODY_BYTES {
+                return;
+            }
+            if !is_archive_ipc_origin_allowed(&req.uri().to_string()) {
+                return;
+            }
+            let Ok(msg) = serde_json::from_str::<ArchiveViewerIpcMessage>(req.body()) else {
+                return;
+            };
+            if msg.token != expected_token {
+                return;
+            }
+            let _ = ipc_proxy.send_event(UserEvent::ArchiveViewerIpc(Box::new(msg)));
+        })
+        .build(&win)
+    else {
+        drop(win);
+        return;
+    };
+
+    win.set_focus();
+    let _ = wv.focus();
+
+    *archive_viewer = Some(ArchiveViewerRuntime {
+        window: win,
+        webview: wv,
+        ready: false,
+        prepend_req_ids: HashSet::new(),
+        append_search_req_ids: HashSet::new(),
+    });
+}
+
+fn start_backfill_on_service(
+    service: ServiceId,
+    scope: &str,
+    messenger: &mut ServiceRuntime,
+    zalo: &mut ServiceRuntime,
+) -> bool {
+    let clean_scope = match scope {
+        "3m" | "1y" | "all" => scope,
+        _ => "3m",
+    };
+    let rt = match service {
+        ServiceId::Messenger => messenger,
+        ServiceId::Zalo => zalo,
+    };
+    if rt.deferred_load || rt.is_offline_page || rt.is_logging_out {
+        return false;
+    }
+    rt.archive_backfilling = true;
+    let script = format!(
+        "window.__chathubStartBackfill && window.__chathubStartBackfill({clean_scope:?});"
+    );
+    let _ = rt.webview.evaluate_script(&script);
+    true
+}
+
+fn stop_backfill_on_service(rt: &mut ServiceRuntime) {
+    if rt.archive_backfilling {
+        rt.archive_backfilling = false;
+    }
+    if !rt.deferred_load {
+        let _ = rt
+            .webview
+            .evaluate_script("window.__chathubStopBackfill && window.__chathubStopBackfill();");
+    }
+}
+
+fn run_smoke_test_guards(archive_media_store: &archive::media::MediaStore) -> bool {
     let allowed = [
         "https://www.facebook.com/messages/",
         "https://www.facebook.com/messages/t/12345",
@@ -1563,6 +1886,30 @@ fn run_smoke_test_guards() -> bool {
         && build_protocol_response("/image/../../etc/passwd", "ok", &empty_preview_registry)
             .status()
             == wry::http::StatusCode::BAD_REQUEST;
+    let archive_protocol_ok = build_archive_protocol_response(
+        Some("localhost"),
+        "/archive.html",
+        "ok",
+        archive_media_store,
+    )
+    .status()
+        == wry::http::StatusCode::OK
+        && build_archive_protocol_response(
+            Some("evil.com"),
+            "/archive.html",
+            "ok",
+            archive_media_store,
+        )
+        .status()
+            == wry::http::StatusCode::FORBIDDEN
+        && build_archive_protocol_response(
+            Some("localhost"),
+            "/media/../../etc/passwd",
+            "ok",
+            archive_media_store,
+        )
+        .status()
+            == wry::http::StatusCode::BAD_REQUEST;
     let png_magic_ok =
         detect_image_format(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").is_some()
             && detect_image_format(b"<html><body>bad</body></html>").is_none();
@@ -1587,8 +1934,27 @@ fn run_smoke_test_guards() -> bool {
         && base64_ok
         && png_magic_ok
         && viewer_protocol_ok
+        && archive_protocol_ok
         && is_viewer_ipc_origin_allowed(PREVIEW_VIEWER_URL)
         && !is_viewer_ipc_origin_allowed("about:blank")
+        && is_archive_ipc_origin_allowed(ARCHIVE_VIEWER_URL)
+        && !is_archive_ipc_origin_allowed("about:blank")
+        && !is_archive_ipc_origin_allowed("chathub-archive://evil.com/archive.html")
+        && is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "archive_messages_batch",
+            "https://www.facebook.com/messages/t/123",
+        )
+        && is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "archive_backfill_status",
+            "https://chat.zalo.me/",
+        )
+        && !is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "archive_messages_batch",
+            "http://chat.zalo.me/",
+        )
         && safe_external_url("https://www.fbsbx.com/test").is_none()
         && safe_external_url_for(ServiceId::Zalo, "https://example.com").is_some()
         && is_ipc_origin_allowed(
@@ -1634,10 +2000,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let ipc_token = generate_ipc_token();
     let viewer_ipc_token = generate_ipc_token();
+    let archive_ipc_token = generate_ipc_token();
     let topbar_html = TOPBAR_HTML_TEMPLATE.replace("__IPC_TOKEN__", &ipc_token);
     let unified_html = UNIFIED_HTML_TEMPLATE.replace("__IPC_TOKEN__", &ipc_token);
     let image_viewer_html =
         IMAGE_VIEWER_HTML_TEMPLATE.replace("__VIEWER_IPC_TOKEN__", &viewer_ipc_token);
+    let archive_viewer_html =
+        ARCHIVE_VIEWER_HTML_TEMPLATE.replace("__ARCHIVE_IPC_TOKEN__", &archive_ipc_token);
     let mut viewer_store = ImageViewerStore::new(image_viewer_html, viewer_ipc_token);
 
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -1645,6 +2014,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.set_activation_policy(ActivationPolicy::Regular);
 
     let proxy = event_loop.create_proxy();
+
+    let archive_event_proxy = proxy.clone();
+    let mut archive_worker = if is_smoke_test {
+        ArchiveWorkerHandle::spawn_in_memory(move |ev| {
+            let _ = archive_event_proxy.send_event(UserEvent::ArchiveWorkerEvent(Box::new(ev)));
+        })?
+    } else {
+        ArchiveWorkerHandle::spawn_default(move |ev| {
+            let _ = archive_event_proxy.send_event(UserEvent::ArchiveWorkerEvent(Box::new(ev)));
+        })?
+    };
+    if !is_smoke_test {
+        archive_worker.send(ArchiveCommand::RequestServiceConfigs);
+        archive_worker.send(ArchiveCommand::LoadPendingMedia { limit: 64 });
+    }
 
     let monitors: Vec<_> = event_loop.available_monitors().collect();
     let initial_state = load_window_state(&monitors);
@@ -1771,6 +2155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "reload_active" => {
                         let _ = topbar_ipc_proxy
                             .send_event(UserEvent::MenuAction(MenuAction::Reload));
+                    }
+                    "open_archive" => {
+                        let _ = topbar_ipc_proxy.send_event(UserEvent::OpenArchive);
                     }
                     "logout" => {
                         if let Some(svc) = msg.service.as_deref().and_then(ServiceId::from_str_id) {
@@ -1948,6 +2335,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let main_window_id = window.id();
     let mut next_preview_request_id: u64 = 0;
+    let mut archive_viewer: Option<ArchiveViewerRuntime> = None;
+    let mut archive_media_queue = ArchiveMediaQueue::default();
+    let mut latest_archive_config: Option<(bool, Vec<String>, Vec<String>)> = None;
+    let mut last_archive_live_refresh: Option<Instant> = None;
 
     event_loop.run(move |event, event_loop_target, control_flow| {
         let _keep_app_nap_guard = &_app_nap_guard;
@@ -2155,6 +2546,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         _ => {}
+                    }
+                } else if archive_viewer
+                    .as_ref()
+                    .is_some_and(|av| av.window.id() == window_id)
+                {
+                    if matches!(win_event, WindowEvent::CloseRequested) {
+                        archive_viewer = None;
+                        if is_app_window_visible(&window) {
+                            window.set_focus();
+                        }
                     }
                 } else if viewer_store.viewers.contains_key(&window_id) {
                     match win_event {
@@ -2570,13 +2971,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ServiceId::Messenger => &messenger,
                         ServiceId::Zalo => &zalo,
                     };
-                    let _ = start_download_url(&rt.webview, rt.mac_handles.as_ref(), &url);
+                    if start_download_url(&rt.webview, rt.mac_handles.as_ref(), &url) {
+                        archive_media_queue.set_user_download_busy(1);
+                    }
+                }
+                UserEvent::UserDownloadStarted => {
+                    archive_media_queue.set_user_download_busy(1);
                 }
                 UserEvent::DownloadCompleted {
                     service,
                     filename,
                     success,
                 } => {
+                    archive_media_queue.set_user_download_busy(-1);
+                    dispatch_pending_archive_media(
+                        &mut archive_media_queue,
+                        &archive_worker,
+                        &messenger,
+                        &zalo,
+                    );
                     let name = filename.as_deref().unwrap_or("tệp");
                     let status = if success {
                         format!(
@@ -2642,6 +3055,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     active_service,
                                     &messenger,
                                 );
+                                if let Some((media_en, ref msg_ex, _)) = latest_archive_config {
+                                    sync_service_archive_config(&messenger, media_en, msg_ex);
+                                }
                             }
                             ServiceId::Zalo => {
                                 sync_single_service_active_state(
@@ -2651,8 +3067,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &zalo,
                                 );
                                 sync_zalo_sidebar_width(&zalo, messenger_sidebar_width);
+                                if let Some((media_en, _, ref zalo_ex)) = latest_archive_config {
+                                    sync_service_archive_config(&zalo, media_en, zalo_ex);
+                                }
                             }
                         }
+                        dispatch_pending_archive_media(
+                            &mut archive_media_queue,
+                            &archive_worker,
+                            &messenger,
+                            &zalo,
+                        );
                         let sidebar_w =
                             compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
                         sync_unified_overlay(
@@ -2978,6 +3403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rt.is_offline_page = false;
                     rt.overlay_yielded = false;
                     rt.sidebar_collapsed = false;
+                    rt.archive_backfilling = false;
                     let _ = rt.webview.load_url(service.home_url());
                     unified
                         .aggregator
@@ -3382,6 +3808,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rt.expecting_manual_load = true;
                     rt.overlay_yielded = false;
                     rt.sidebar_collapsed = false;
+                    let was_backfilling = rt.archive_backfilling;
+                    stop_backfill_on_service(rt);
+                    archive_media_queue.clear_service(service);
+                    if was_backfilling {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "backfill_status",
+                                    "status": {
+                                        "service": service.as_str(),
+                                        "done": true,
+                                        "reason": "stopped",
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     let _ = rt.webview.load_url(service.home_url());
                     unified.aggregator.clear_service(service, ServiceFeedStatus::Auth);
                     if !messenger.deferred_load && !zalo.deferred_load {
@@ -3469,7 +3913,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     tmp_path.clone(),
                                     title_hint,
                                 );
-                                if !started {
+                                if started {
+                                    archive_media_queue.set_user_preview_busy(1);
+                                } else {
                                     let _ = std::fs::remove_file(&tmp_path);
                                 }
                             }
@@ -3477,6 +3923,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
                 UserEvent::PreviewDownloadCompleted(result) => {
+                    archive_media_queue.set_user_preview_busy(-1);
+                    dispatch_pending_archive_media(
+                        &mut archive_media_queue,
+                        &archive_worker,
+                        &messenger,
+                        &zalo,
+                    );
                     if debug_log_enabled() {
                         eprintln!(
                             "[chathub:{:?}] PREVIEW_DOWNLOAD_DONE req={} ok={}",
@@ -3590,14 +4043,754 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                UserEvent::OpenArchive => {
+                    open_or_focus_archive_viewer(
+                        &mut archive_viewer,
+                        &archive_viewer_html,
+                        &archive_ipc_token,
+                        archive_worker.media_store(),
+                        event_loop_target,
+                        &window,
+                        &proxy,
+                    );
+                }
+                UserEvent::ArchiveMessagesBatch(batch) => {
+                    archive_worker.send(ArchiveCommand::IngestBatch(batch));
+                }
+                UserEvent::ArchiveBackfillStatus {
+                    service,
+                    thread_id,
+                    added,
+                    scanned,
+                    done,
+                    reason,
+                } => {
+                    let rt = match service {
+                        ServiceId::Messenger => &mut messenger,
+                        ServiceId::Zalo => &mut zalo,
+                    };
+                    if rt.archive_backfilling != !done {
+                        rt.archive_backfilling = !done;
+                        sync_topbar_ui(
+                            &topbar_webview,
+                            &mut last_topbar_state,
+                            active_tab,
+                            active_service,
+                            &messenger,
+                            &zalo,
+                            false,
+                        );
+                    }
+                    if let Some(ref av) = archive_viewer {
+                        eval_archive_viewer_event(
+                            av,
+                            &serde_json::json!({
+                                "type": "backfill_status",
+                                "status": {
+                                    "service": service.as_str(),
+                                    "thread_id": thread_id,
+                                    "added": added,
+                                    "scanned": scanned,
+                                    "done": done,
+                                    "reason": reason,
+                                }
+                            }),
+                        );
+                    }
+                }
+                UserEvent::ArchiveMediaDownloadCompleted(result) => {
+                    if debug_log_enabled() {
+                        eprintln!(
+                            "[chathub:{:?}] ARCHIVE_MEDIA_DONE job={} ok={}",
+                            result.service, result.job_id, result.success
+                        );
+                    }
+                    if let Some((svc, url)) = archive_media_queue.complete_job(result.job_id) {
+                        if result.success {
+                            archive_worker.send(ArchiveCommand::FinalizeDownloadedMedia {
+                                service: svc,
+                                url,
+                                temp_path: result.temp_path,
+                            });
+                        } else {
+                            let _ = std::fs::remove_file(&result.temp_path);
+                            archive_worker.send(ArchiveCommand::MarkMediaDownloadFailed {
+                                service: svc,
+                                url,
+                            });
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&result.temp_path);
+                    }
+                    dispatch_pending_archive_media(
+                        &mut archive_media_queue,
+                        &archive_worker,
+                        &messenger,
+                        &zalo,
+                    );
+                }
+                UserEvent::ArchiveWorkerEvent(ev) => match *ev {
+                    ArchiveEvent::BatchIngested {
+                        thread_pk,
+                        changed_count,
+                        pending_media,
+                    } => {
+                        for job in pending_media {
+                            archive_media_queue.enqueue(job);
+                        }
+                        dispatch_pending_archive_media(
+                            &mut archive_media_queue,
+                            &archive_worker,
+                            &messenger,
+                            &zalo,
+                        );
+                        if changed_count > 0 {
+                            if let Some(ref av) = archive_viewer {
+                                let now = Instant::now();
+                                let should_push = last_archive_live_refresh.is_none_or(|prev| {
+                                    now.duration_since(prev) >= Duration::from_millis(900)
+                                });
+                                if should_push {
+                                    last_archive_live_refresh = Some(now);
+                                    eval_archive_viewer_event(
+                                        av,
+                                        &serde_json::json!({
+                                            "type": "live_update",
+                                            "thread_pk": thread_pk,
+                                        }),
+                                    );
+                                    archive_worker.send(ArchiveCommand::GetStats);
+                                }
+                            }
+                        }
+                    }
+                    ArchiveEvent::MediaStored { updated_messages } => {
+                        if updated_messages > 0 {
+                            if let Some(ref av) = archive_viewer {
+                                eval_archive_viewer_event(
+                                    av,
+                                    &serde_json::json!({ "type": "live_update" }),
+                                );
+                                archive_worker.send(ArchiveCommand::GetStats);
+                            }
+                        }
+                    }
+                    ArchiveEvent::PendingMediaLoaded(jobs) => {
+                        for job in jobs {
+                            archive_media_queue.enqueue(job);
+                        }
+                        dispatch_pending_archive_media(
+                            &mut archive_media_queue,
+                            &archive_worker,
+                            &messenger,
+                            &zalo,
+                        );
+                    }
+                    ArchiveEvent::ServiceArchiveConfig {
+                        media_enabled,
+                        messenger_excluded,
+                        zalo_excluded,
+                    } => {
+                        if !media_enabled {
+                            archive_media_queue.clear_all_pending();
+                        }
+                        sync_service_archive_config(&messenger, media_enabled, &messenger_excluded);
+                        sync_service_archive_config(&zalo, media_enabled, &zalo_excluded);
+                        latest_archive_config =
+                            Some((media_enabled, messenger_excluded, zalo_excluded));
+                    }
+                    ArchiveEvent::ThreadsLoaded {
+                        request_id,
+                        threads,
+                    } => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "threads",
+                                    "request_id": request_id,
+                                    "threads": threads,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::MessagesLoaded { request_id, page } => {
+                        if let Some(ref mut av) = archive_viewer {
+                            let prepend = av.prepend_req_ids.remove(&request_id);
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "messages",
+                                    "request_id": request_id,
+                                    "prepend": prepend,
+                                    "page": page,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::SearchResults { request_id, page } => {
+                        if let Some(ref mut av) = archive_viewer {
+                            let append = av.append_search_req_ids.remove(&request_id);
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "search_results",
+                                    "request_id": request_id,
+                                    "append": append,
+                                    "page": page,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::StatsLoaded(stats) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "stats",
+                                    "stats": stats,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::SettingsUpdated(stats) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "settings_updated",
+                                    "stats": stats,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::BlacklistUpdated { list, stats } => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "blacklist",
+                                    "list": list,
+                                    "stats": stats,
+                                    "toast": "Đã cập nhật danh sách loại trừ.",
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::BlacklistLoaded(list) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "blacklist",
+                                    "list": list,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::ThreadDeleted { thread_pk, stats } => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "thread_deleted",
+                                    "thread_pk": thread_pk,
+                                    "stats": stats,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::ArchiveWiped(stats) => {
+                        archive_media_queue.clear_all_pending();
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "archive_wiped",
+                                    "stats": stats,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::ImportProgress(progress) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "import_progress",
+                                    "progress": progress,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::ImportCompleted { report, stats } => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "import_completed",
+                                    "report": report,
+                                    "stats": stats,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::ExportCompleted(report) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "export_completed",
+                                    "report": report,
+                                }),
+                            );
+                        }
+                    }
+                    ArchiveEvent::Error(message) => {
+                        if let Some(ref av) = archive_viewer {
+                            eval_archive_viewer_event(
+                                av,
+                                &serde_json::json!({
+                                    "type": "error",
+                                    "message": message,
+                                }),
+                            );
+                        }
+                    }
+                },
+                UserEvent::ArchiveViewerIpc(msg) => {
+                    let msg = *msg;
+                    let req_id = msg.request_id.unwrap_or(0);
+                    match msg.action.as_str() {
+                        "ready" => {
+                            if let Some(ref mut av) = archive_viewer {
+                                av.ready = true;
+                                if messenger.archive_backfilling || zalo.archive_backfilling {
+                                    let svc = if messenger.archive_backfilling {
+                                        ServiceId::Messenger
+                                    } else {
+                                        ServiceId::Zalo
+                                    };
+                                    eval_archive_viewer_event(
+                                        av,
+                                        &serde_json::json!({
+                                            "type": "backfill_status",
+                                            "status": {
+                                                "service": svc.as_str(),
+                                                "done": false,
+                                                "reason": "running",
+                                            }
+                                        }),
+                                    );
+                                }
+                            }
+                            archive_worker.send(ArchiveCommand::GetStats);
+                            archive_worker.send(ArchiveCommand::QueryThreads {
+                                request_id: 0,
+                                service: None,
+                                filter_text: None,
+                                limit: 200,
+                                offset: 0,
+                            });
+                        }
+                        "get_stats" => {
+                            archive_worker.send(ArchiveCommand::GetStats);
+                        }
+                        "query_threads" => {
+                            let svc = msg.service.as_deref().and_then(ServiceId::from_str_id);
+                            archive_worker.send(ArchiveCommand::QueryThreads {
+                                request_id: req_id,
+                                service: svc,
+                                filter_text: msg.filter_text,
+                                limit: msg.limit.unwrap_or(200),
+                                offset: msg.offset.unwrap_or(0),
+                            });
+                        }
+                        "query_messages" => {
+                            if let Some(thread_pk) = msg.thread_pk {
+                                if msg.before_id.is_some() {
+                                    if let Some(ref mut av) = archive_viewer {
+                                        av.prepend_req_ids.insert(req_id);
+                                    }
+                                }
+                                archive_worker.send(ArchiveCommand::QueryMessages {
+                                    request_id: req_id,
+                                    thread_pk,
+                                    limit: msg.limit.unwrap_or(120),
+                                    before_id: msg.before_id,
+                                    around_id: msg.around_id,
+                                });
+                            }
+                        }
+                        "search" => {
+                            let offset = msg.offset.unwrap_or(0);
+                            if offset > 0 {
+                                if let Some(ref mut av) = archive_viewer {
+                                    av.append_search_req_ids.insert(req_id);
+                                }
+                            }
+                            archive_worker.send(ArchiveCommand::Search {
+                                request_id: req_id,
+                                query: SearchQuery {
+                                    query: msg.query.unwrap_or_default(),
+                                    service: msg.service,
+                                    thread_pk: msg.thread_pk,
+                                    has_media: msg.has_media.unwrap_or(false),
+                                    date_from: msg.date_from,
+                                    date_to: msg.date_to,
+                                    limit: msg.limit,
+                                    offset: Some(offset),
+                                },
+                            });
+                        }
+                        "open_media" => {
+                            if let Some(sha) = msg.sha256.filter(|s| is_valid_sha256_hex(s)) {
+                                let svc = msg
+                                    .service
+                                    .as_deref()
+                                    .and_then(ServiceId::from_str_id)
+                                    .unwrap_or(ServiceId::Messenger);
+                                archive_worker.send(ArchiveCommand::TouchMedia {
+                                    sha256: sha.clone(),
+                                });
+                                let preview_id = generate_ipc_token();
+                                match archive_worker
+                                    .media_store()
+                                    .copy_to_preview_cache(&sha, &preview_id)
+                                {
+                                    Ok(validated) => {
+                                        viewer_store.open_validated(
+                                            validated,
+                                            svc,
+                                            msg.title,
+                                            event_loop_target,
+                                            &window,
+                                            &proxy,
+                                        );
+                                    }
+                                    Err(_) => {
+                                        if let Some(ref av) = archive_viewer {
+                                            eval_archive_viewer_event(
+                                                av,
+                                                &serde_json::json!({
+                                                    "type": "toast",
+                                                    "message": "Không tìm thấy tệp ảnh cục bộ này.",
+                                                    "is_error": true,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "start_backfill" => {
+                            let scope = msg.scope.as_deref().unwrap_or("3m");
+                            let started = start_backfill_on_service(
+                                active_service,
+                                scope,
+                                &mut messenger,
+                                &mut zalo,
+                            );
+                            if started {
+                                sync_topbar_ui(
+                                    &topbar_webview,
+                                    &mut last_topbar_state,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                    false,
+                                );
+                            } else if let Some(ref av) = archive_viewer {
+                                eval_archive_viewer_event(
+                                    av,
+                                    &serde_json::json!({
+                                        "type": "backfill_status",
+                                        "status": {
+                                            "service": active_service.as_str(),
+                                            "done": true,
+                                            "reason": "not_in_chat",
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        "stop_backfill" => {
+                            stop_backfill_on_service(&mut messenger);
+                            stop_backfill_on_service(&mut zalo);
+                            sync_topbar_ui(
+                                &topbar_webview,
+                                &mut last_topbar_state,
+                                active_tab,
+                                active_service,
+                                &messenger,
+                                &zalo,
+                                false,
+                            );
+                        }
+                        "import_fb_json" => {
+                            let tz = msg.tz_offset_mins.unwrap_or(0);
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Chọn thư mục Facebook Messages JSON (messages hoặc inbox)")
+                                .pick_folder()
+                            {
+                                archive_worker.send(ArchiveCommand::ImportFbPaths {
+                                    paths: vec![folder],
+                                    tz_offset_mins: tz,
+                                });
+                            }
+                        }
+                        "export_archive" => {
+                            let fmt = msg
+                                .format
+                                .as_deref()
+                                .and_then(ExportFormat::from_str_id)
+                                .unwrap_or(ExportFormat::Html);
+                            let scope_opt = match msg.scope.as_deref() {
+                                Some("search") => Some(ExportScope::Search(SearchQuery {
+                                    query: msg.query.unwrap_or_default(),
+                                    service: msg.service,
+                                    thread_pk: msg.thread_pk,
+                                    has_media: msg.has_media.unwrap_or(false),
+                                    date_from: msg.date_from,
+                                    date_to: msg.date_to,
+                                    limit: Some(500),
+                                    offset: Some(0),
+                                })),
+                                _ => msg.thread_pk.map(ExportScope::Thread),
+                            };
+                            if let Some(scope) = scope_opt {
+                                let ext = fmt.extension();
+                                let default_name = format!("chathub-archive.{ext}");
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_title("Xuất Kho Lưu Trữ ChatHub")
+                                    .set_file_name(&default_name)
+                                    .add_filter(ext.to_ascii_uppercase(), &[ext])
+                                    .save_file()
+                                {
+                                    archive_worker.send(ArchiveCommand::ExportArchive {
+                                        scope,
+                                        format: fmt,
+                                        dest_path: dest,
+                                    });
+                                }
+                            }
+                        }
+                        "update_settings" => {
+                            let settings = ArchiveSettings {
+                                media_save_enabled: msg.media_save_enabled.unwrap_or(true),
+                                media_max_bytes: msg
+                                    .media_max_bytes
+                                    .unwrap_or(archive::db::DEFAULT_MEDIA_MAX_BYTES),
+                            };
+                            archive_worker.send(ArchiveCommand::UpdateSettings { settings });
+                        }
+                        "set_blacklist" => {
+                            if let (Some(svc), Some(tk)) = (
+                                msg.service.as_deref().and_then(ServiceId::from_str_id),
+                                msg.thread_key,
+                            ) {
+                                archive_worker.send(ArchiveCommand::SetBlacklist {
+                                    service: svc,
+                                    thread_key: tk,
+                                    title: msg.title.unwrap_or_default(),
+                                    blocked: msg.blocked.unwrap_or(true),
+                                });
+                            }
+                        }
+                        "list_blacklist" => {
+                            archive_worker.send(ArchiveCommand::ListBlacklist);
+                        }
+                        "delete_thread" => {
+                            if let Some(thread_pk) = msg.thread_pk {
+                                archive_worker.send(ArchiveCommand::DeleteThread { thread_pk });
+                            }
+                        }
+                        "wipe_all" => {
+                            archive_worker.send(ArchiveCommand::WipeAll);
+                        }
+                        "jump_to_thread" => {
+                            if let (Some(svc), Some(thread_key)) = (
+                                msg.service.as_deref().and_then(ServiceId::from_str_id),
+                                msg.thread_key,
+                            ) {
+                                let was_hidden = !is_app_window_visible(&window);
+                                unhide_nsapp();
+                                if window.is_minimized() {
+                                    window.set_minimized(false);
+                                }
+                                window.set_visible(true);
+                                window.set_focus();
+                                tray_toggle_item.set_text("Ẩn ChatHub");
+
+                                let prev_tab = active_tab;
+                                let prev_service = active_service;
+                                active_service = svc;
+                                if active_tab != ViewTab::Unified {
+                                    active_tab = match svc {
+                                        ServiceId::Messenger => ViewTab::Messenger,
+                                        ServiceId::Zalo => ViewTab::Zalo,
+                                    };
+                                }
+
+                                let target_needs_bounds = match active_service {
+                                    ServiceId::Messenger => messenger.needs_bounds_sync,
+                                    ServiceId::Zalo => zalo.needs_bounds_sync,
+                                };
+                                if target_needs_bounds {
+                                    let (_, content_rect) = compute_layout_rects(&window);
+                                    match active_service {
+                                        ServiceId::Messenger => {
+                                            sync_bounds_if_needed(&mut messenger, content_rect)
+                                        }
+                                        ServiceId::Zalo => {
+                                            sync_bounds_if_needed(&mut zalo, content_rect)
+                                        }
+                                    }
+                                }
+
+                                let triggered_deferred_load = match active_service {
+                                    ServiceId::Messenger => {
+                                        let started = ensure_service_loaded(&mut messenger);
+                                        if prev_service != ServiceId::Messenger {
+                                            let _ = messenger.webview.set_visible(true);
+                                            let _ = zalo.webview.set_visible(false);
+                                        }
+                                        let _ = messenger.webview.focus();
+                                        started
+                                    }
+                                    ServiceId::Zalo => {
+                                        let started = ensure_service_loaded(&mut zalo);
+                                        if prev_service != ServiceId::Zalo {
+                                            let _ = zalo.webview.set_visible(true);
+                                            let _ = messenger.webview.set_visible(false);
+                                        }
+                                        let _ = zalo.webview.focus();
+                                        started
+                                    }
+                                };
+
+                                if !messenger.deferred_load && !zalo.deferred_load {
+                                    warmup_deadline = None;
+                                }
+
+                                let target_title = msg.title.unwrap_or_default();
+                                if triggered_deferred_load {
+                                    pending_open_thread =
+                                        Some((svc, thread_key.clone(), target_title));
+                                } else {
+                                    pending_open_thread = None;
+                                    if let (Ok(id_json), Ok(title_json)) = (
+                                        serde_json::to_string(&thread_key),
+                                        serde_json::to_string(&target_title),
+                                    ) {
+                                        let safe_id = escape_json_for_js_script(&id_json);
+                                        let safe_title = escape_json_for_js_script(&title_json);
+                                        let script = format!(
+                                            "window.__chathubOpenThread && window.__chathubOpenThread({safe_id}, {safe_title});"
+                                        );
+                                        let target_rt = match active_service {
+                                            ServiceId::Messenger => &messenger,
+                                            ServiceId::Zalo => &zalo,
+                                        };
+                                        let _ = target_rt.webview.evaluate_script(&script);
+                                    }
+                                }
+
+                                unified.aggregator.set_active_selection(svc, thread_key);
+                                let sidebar_w =
+                                    compute_sidebar_metrics(messenger_sidebar_width, zoom_level);
+                                sync_unified_overlay(
+                                    &window,
+                                    &mut unified,
+                                    active_tab,
+                                    is_active_service_overlay_blocked(
+                                        active_service,
+                                        &messenger,
+                                        &zalo,
+                                    ),
+                                    sidebar_w,
+                                );
+                                let scrapers_on = should_enable_unified_scrapers(
+                                    &window,
+                                    active_tab,
+                                    sidebar_w,
+                                    is_active_service_collapsed(
+                                        active_service,
+                                        &messenger,
+                                        &zalo,
+                                    ),
+                                );
+                                sync_unified_service_scrapers(
+                                    &mut unified,
+                                    &messenger,
+                                    &zalo,
+                                    scrapers_on,
+                                    prev_tab != active_tab || was_hidden,
+                                );
+                                if active_tab == ViewTab::Unified {
+                                    sync_unified_sidebar_data(
+                                        &mut unified,
+                                        active_service,
+                                        &messenger,
+                                        &zalo,
+                                        false,
+                                    );
+                                }
+                                window.set_title(&format!(
+                                    "ChatHub — {}",
+                                    active_tab.display_name()
+                                ));
+                                sync_topbar_ui(
+                                    &topbar_webview,
+                                    &mut last_topbar_state,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                    false,
+                                );
+                                sync_service_active_states(
+                                    &window,
+                                    active_tab,
+                                    active_service,
+                                    &messenger,
+                                    &zalo,
+                                );
+                                if !is_smoke_test
+                                    && (prev_tab != active_tab || prev_service != active_service)
+                                {
+                                    save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 UserEvent::MenuAction(action) => {
+                    let archive_focused = archive_viewer
+                        .as_ref()
+                        .is_some_and(|av| av.window.is_focused());
                     let focused_viewer_id = viewer_store
                         .viewers
                         .iter()
                         .find(|(_, rt)| rt.window.is_focused())
                         .map(|(&id, _)| id);
 
-                    let viewer_handled = if let Some(viewer_id) = focused_viewer_id {
+                    let secondary_handled = if archive_focused {
+                        matches!(
+                            action,
+                            MenuAction::Reload
+                                | MenuAction::ToggleInfoPanel
+                                | MenuAction::ToggleZaloRail
+                                | MenuAction::GoBack
+                                | MenuAction::GoForward
+                                | MenuAction::GoHome
+                                | MenuAction::ZoomIn
+                                | MenuAction::ZoomOut
+                                | MenuAction::ZoomReset
+                        )
+                    } else if let Some(viewer_id) = focused_viewer_id {
                         match action {
                             MenuAction::ZoomIn => {
                                 if let Some(rt) = viewer_store.viewers.get(&viewer_id) {
@@ -3634,13 +4827,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         false
                     };
 
-                    if !viewer_handled {
+                    if !secondary_handled {
                         match action {
                     MenuAction::ToggleVisible => {
                         let _ = proxy.send_event(UserEvent::TrayToggle);
                     }
                     MenuAction::SwitchTab(tab) => {
                         let _ = proxy.send_event(UserEvent::SwitchTab(tab));
+                    }
+                    MenuAction::OpenArchive => {
+                        let _ = proxy.send_event(UserEvent::OpenArchive);
+                    }
+                    MenuAction::SyncActiveChatHistory => {
+                        open_or_focus_archive_viewer(
+                            &mut archive_viewer,
+                            &archive_viewer_html,
+                            &archive_ipc_token,
+                            archive_worker.media_store(),
+                            event_loop_target,
+                            &window,
+                            &proxy,
+                        );
+                        if start_backfill_on_service(
+                            active_service,
+                            "3m",
+                            &mut messenger,
+                            &mut zalo,
+                        ) {
+                            sync_topbar_ui(
+                                &topbar_webview,
+                                &mut last_topbar_state,
+                                active_tab,
+                                active_service,
+                                &messenger,
+                                &zalo,
+                                false,
+                            );
+                        }
                     }
                     MenuAction::GoHome => {
                         unhide_nsapp();
@@ -3868,6 +5091,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     MenuAction::Quit => {
                         is_quitting = true;
                         save_deadline = None;
+                        archive_viewer = None;
+                        archive_worker.shutdown_and_join();
                         viewer_store.shutdown_all(!is_smoke_test);
                         if !is_smoke_test {
                             save_window_state(
@@ -3902,7 +5127,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 UserEvent::SmokeTestDone => {
-                    let guards_ok = run_smoke_test_guards();
+                    let guards_ok = run_smoke_test_guards(archive_worker.media_store());
+                    archive_viewer = None;
+                    archive_worker.shutdown_and_join();
                     println!(
                         "SMOKE_TEST_OK window=true tray=true menu=true services=2 guards={guards_ok}"
                     );
@@ -3910,6 +5137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             Event::LoopDestroyed if !is_smoke_test => {
+                archive_viewer = None;
+                archive_worker.shutdown_and_join();
                 viewer_store.shutdown_all(true);
                 save_window_state(
                     &window,
@@ -4167,6 +5396,26 @@ mod tests {
             "open_image_preview",
             "http://www.facebook.com/messages/"
         ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "archive_messages_batch",
+            "https://www.facebook.com/messages/t/12345"
+        ));
+        assert!(is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "archive_backfill_status",
+            "https://chat.zalo.me/"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Zalo,
+            "archive_messages_batch",
+            "about:blank"
+        ));
+        assert!(!is_ipc_origin_allowed(
+            ServiceId::Messenger,
+            "archive_backfill_status",
+            "http://www.facebook.com/messages/"
+        ));
     }
 
     #[test]
@@ -4179,6 +5428,7 @@ mod tests {
             zalo_unread: 0,
             messenger_offline: false,
             zalo_offline: false,
+            archive_backfilling: false,
         };
         let state_b = TopbarUiState {
             active_tab: ViewTab::Zalo,

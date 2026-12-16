@@ -17,6 +17,16 @@ pub struct PreviewDownloadResult {
 
 pub type PreviewDownloadCompleteCallback = Box<dyn Fn(PreviewDownloadResult) + 'static>;
 
+#[derive(Debug, Clone)]
+pub struct ArchiveMediaDownloadResult {
+    pub job_id: u64,
+    pub service: ServiceId,
+    pub temp_path: PathBuf,
+    pub success: bool,
+}
+
+pub type ArchiveMediaDownloadCallback = Box<dyn Fn(ArchiveMediaDownloadResult) + 'static>;
+
 const DOWNLOAD_RESERVATION_TTL: Duration = Duration::from_secs(30 * 60);
 
 fn in_flight_downloads() -> &'static Mutex<HashMap<PathBuf, Instant>> {
@@ -86,8 +96,8 @@ mod macos {
     use wry::WebViewExtMacOS;
 
     use super::{
-        release_download_destination, reserve_download_destination,
-        PreviewDownloadCompleteCallback, PreviewDownloadResult,
+        release_download_destination, reserve_download_destination, ArchiveMediaDownloadCallback,
+        ArchiveMediaDownloadResult, PreviewDownloadCompleteCallback, PreviewDownloadResult,
     };
     use crate::image_viewer::MAX_HTTP_IMAGE_BYTES;
     use crate::service::ServiceId;
@@ -119,12 +129,18 @@ mod macos {
             dest_tmp: std::path::PathBuf,
             title_hint: Option<String>,
         },
+        ArchiveMedia {
+            job_id: u64,
+            service: ServiceId,
+            dest_tmp: std::path::PathBuf,
+        },
     }
 
     pub struct ChatHubDownloadDelegateIvars {
         service: ServiceId,
         on_complete: DownloadCompleteCallback,
         on_preview_complete: PreviewDownloadCompleteCallback,
+        on_archive_media_complete: ArchiveMediaDownloadCallback,
         tasks: RefCell<HashMap<usize, DownloadTask>>,
     }
 
@@ -146,11 +162,14 @@ mod macos {
                 decision_handler: &DynBlock<dyn Fn(WKDownloadRedirectPolicy)>,
             ) {
                 let key = (download as *const WKDownload) as usize;
-                let preview_service = match self.ivars().tasks.borrow().get(&key) {
-                    Some(DownloadTask::PreviewImage { service, .. }) => Some(*service),
+                let guarded_image_service = match self.ivars().tasks.borrow().get(&key) {
+                    Some(
+                        DownloadTask::PreviewImage { service, .. }
+                        | DownloadTask::ArchiveMedia { service, .. },
+                    ) => Some(*service),
                     _ => None,
                 };
-                if let Some(service) = preview_service {
+                if let Some(service) = guarded_image_service {
                     let allowed = request
                         .URL()
                         .and_then(|u| u.absoluteString())
@@ -175,14 +194,19 @@ mod macos {
                 completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
             ) {
                 let key = (download as *const WKDownload) as usize;
-                let preview_info = match self.ivars().tasks.borrow().get(&key) {
-                    Some(DownloadTask::PreviewImage {
-                        service, dest_tmp, ..
-                    }) => Some((*service, dest_tmp.clone())),
+                let guarded_image_info = match self.ivars().tasks.borrow().get(&key) {
+                    Some(
+                        DownloadTask::PreviewImage {
+                            service, dest_tmp, ..
+                        }
+                        | DownloadTask::ArchiveMedia {
+                            service, dest_tmp, ..
+                        },
+                    ) => Some((*service, dest_tmp.clone())),
                     _ => None,
                 };
 
-                if let Some((service, dest_tmp)) = preview_info {
+                if let Some((service, dest_tmp)) = guarded_image_info {
                     let expected_len = response.expectedContentLength();
                     let size_ok = expected_len <= (MAX_HTTP_IMAGE_BYTES as i64);
                     let url_ok = response
@@ -240,6 +264,18 @@ mod macos {
                             success: true,
                         });
                     }
+                    Some(DownloadTask::ArchiveMedia {
+                        job_id,
+                        service,
+                        dest_tmp,
+                    }) => {
+                        (self.ivars().on_archive_media_complete)(ArchiveMediaDownloadResult {
+                            job_id,
+                            service,
+                            temp_path: dest_tmp,
+                            success: true,
+                        });
+                    }
                     Some(DownloadTask::UserDownload { label, dest }) => {
                         release_download_destination(&dest);
                         (self.ivars().on_complete)(self.ivars().service, Some(label), true);
@@ -274,6 +310,18 @@ mod macos {
                             success: false,
                         });
                     }
+                    Some(DownloadTask::ArchiveMedia {
+                        job_id,
+                        service,
+                        dest_tmp,
+                    }) => {
+                        (self.ivars().on_archive_media_complete)(ArchiveMediaDownloadResult {
+                            job_id,
+                            service,
+                            temp_path: dest_tmp,
+                            success: false,
+                        });
+                    }
                     Some(DownloadTask::UserDownload { label, dest }) => {
                         release_download_destination(&dest);
                         (self.ivars().on_complete)(self.ivars().service, Some(label), false);
@@ -291,6 +339,7 @@ mod macos {
             service: ServiceId,
             on_complete: DownloadCompleteCallback,
             on_preview_complete: PreviewDownloadCompleteCallback,
+            on_archive_media_complete: ArchiveMediaDownloadCallback,
             mtm: MainThreadMarker,
         ) -> Retained<Self> {
             let this = mtm
@@ -299,6 +348,7 @@ mod macos {
                     service,
                     on_complete,
                     on_preview_complete,
+                    on_archive_media_complete,
                     tasks: RefCell::new(HashMap::new()),
                 });
             // SAFETY: `this` is freshly allocated on the main thread with initialized ivars
@@ -514,6 +564,7 @@ mod macos {
         on_failure: NavFailureCallback,
         on_download_complete: DownloadCompleteCallback,
         on_preview_download_complete: PreviewDownloadCompleteCallback,
+        on_archive_media_complete: ArchiveMediaDownloadCallback,
     ) -> Option<ServiceWebViewHandles> {
         let mtm = MainThreadMarker::new()?;
         let wk = webview.webview();
@@ -541,6 +592,7 @@ mod macos {
             service,
             on_download_complete,
             on_preview_download_complete,
+            on_archive_media_complete,
             mtm,
         );
 
@@ -592,6 +644,61 @@ mod macos {
                         service,
                         dest_tmp: dest_tmp.clone(),
                         title_hint: title_hint.clone(),
+                    },
+                );
+                let proto = ProtocolObject::from_ref(&*delegate_ref);
+                download.setDelegate(Some(proto));
+            }
+        });
+
+        // SAFETY: `request` and `completion` are valid Objective-C objects on the main thread.
+        unsafe {
+            wk.startDownloadUsingRequest_completionHandler(&request, &completion);
+        }
+        true
+    }
+
+    /// Starts an authenticated background WKDownload into `archive_media/.tmp/`,
+    /// completely decoupled from `PreviewImage` (`ImageViewer`) and `~/Downloads`.
+    pub fn start_archive_media_download_url(
+        webview: &wry::WebView,
+        handles: Option<&ServiceWebViewHandles>,
+        job_id: u64,
+        service: ServiceId,
+        url: &str,
+        dest_tmp: std::path::PathBuf,
+    ) -> bool {
+        let Some(handles) = handles else {
+            return false;
+        };
+        if !is_allowed_image_preview_url(service, url) {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let url_str = NSString::from_str(parsed.as_str());
+        let Some(ns_url) = NSURL::URLWithString(&url_str) else {
+            return false;
+        };
+        let request = NSURLRequest::requestWithURL(&ns_url);
+        let wk = webview.webview();
+        let delegate_ref = handles.download_delegate.clone();
+
+        let completion = RcBlock::new(move |download_ptr: NonNull<WKDownload>| {
+            // SAFETY: WebKit invokes this completion handler on the main thread with a valid
+            // non-null `WKDownload`; registering `ArchiveMedia` before `setDelegate:` ensures
+            // redirect/destination/finish callbacks isolate this job from `PreviewImage` and
+            // `UserDownload`.
+            unsafe {
+                let download = download_ptr.as_ref();
+                let key = (download as *const WKDownload) as usize;
+                delegate_ref.ivars().tasks.borrow_mut().insert(
+                    key,
+                    DownloadTask::ArchiveMedia {
+                        job_id,
+                        service,
+                        dest_tmp: dest_tmp.clone(),
                     },
                 );
                 let proto = ProtocolObject::from_ref(&*delegate_ref);
@@ -851,7 +958,7 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod fallback {
-    use super::PreviewDownloadCompleteCallback;
+    use super::{ArchiveMediaDownloadCallback, PreviewDownloadCompleteCallback};
     use crate::service::ServiceId;
 
     pub type NavFailureCallback = Box<dyn Fn(ServiceId, bool, isize, String) + 'static>;
@@ -865,6 +972,7 @@ mod fallback {
         _on_failure: NavFailureCallback,
         _on_download_complete: DownloadCompleteCallback,
         _on_preview_download_complete: PreviewDownloadCompleteCallback,
+        _on_archive_media_complete: ArchiveMediaDownloadCallback,
     ) -> Option<ServiceWebViewHandles> {
         None
     }
@@ -885,6 +993,17 @@ mod fallback {
         _url: &str,
         _dest_tmp: std::path::PathBuf,
         _title_hint: Option<String>,
+    ) -> bool {
+        false
+    }
+
+    pub fn start_archive_media_download_url(
+        _webview: &wry::WebView,
+        _handles: Option<&ServiceWebViewHandles>,
+        _job_id: u64,
+        _service: ServiceId,
+        _url: &str,
+        _dest_tmp: std::path::PathBuf,
     ) -> bool {
         false
     }
