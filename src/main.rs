@@ -51,11 +51,11 @@ use image_viewer::{
     compute_viewer_window_size_for_bounds, configure_main_window_stage_manager,
     copy_image_file_to_pasteboard, decode_base64, detach_viewer_window_from_parent,
     detect_image_format, is_viewer_ipc_origin_allowed, monitor_rect_from_handle,
-    open_preview_image_in_mac_preview, save_preview_image_to_downloads, strip_data_url_base64,
-    sync_viewer_window_stage_manager, validate_and_finalize_downloaded_preview,
-    write_preview_image_bytes, MonitorRect, PreviewEntry, PreviewProtocolRegistry,
-    ValidatedPreviewImage, MAX_VIEWER_WINDOWS, PREVIEW_PROTOCOL_SCHEME, PREVIEW_VIEWER_URL,
-    VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH,
+    open_preview_image_in_mac_preview, order_viewer_window_relative_to_parent,
+    save_preview_image_to_downloads, strip_data_url_base64, sync_viewer_window_stage_manager,
+    validate_and_finalize_downloaded_preview, write_preview_image_bytes, MonitorRect, PreviewEntry,
+    PreviewProtocolRegistry, ValidatedPreviewImage, MAX_VIEWER_WINDOWS, PREVIEW_PROTOCOL_SCHEME,
+    PREVIEW_VIEWER_URL, VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH,
 };
 use menu::{build_menus, sync_archive_media_menu_checks, sync_backfill_menu_label, MenuAction};
 use service::ServiceId;
@@ -347,6 +347,7 @@ struct ImageViewerRuntime {
     title: String,
     service: ServiceId,
     pinned: bool,
+    ordered_above: bool,
     user_moved: bool,
     was_cascaded: bool,
     last_programmatic_pos: Option<LogicalPosition<f64>>,
@@ -1582,6 +1583,7 @@ impl ImageViewerStore {
                     rt.pinned,
                     is_app_window_visible(main_window),
                 );
+                rt.ordered_above = true;
                 rt.window.set_visible(true);
                 rt.window.set_focus();
                 let _ = rt.webview.focus();
@@ -1750,6 +1752,7 @@ impl ImageViewerStore {
                 title,
                 service,
                 pinned: false,
+                ordered_above: true,
                 user_moved: false,
                 was_cascaded,
                 last_programmatic_pos: Some(win_pos),
@@ -2946,6 +2949,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
 
                             if focused {
+                                for rt in viewer_store.viewers.values_mut() {
+                                    if !rt.pinned && rt.ordered_above {
+                                        order_viewer_window_relative_to_parent(
+                                            &rt.window, &window, false,
+                                        );
+                                        rt.ordered_above = false;
+                                    }
+                                }
                                 visibility_sync_deadline = None;
                                 if active_tab == ViewTab::Unified && !is_smoke_test {
                                     let now = Instant::now();
@@ -2977,6 +2988,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match win_event {
                         WindowEvent::CloseRequested => {
                             viewer_store.close_viewer(window_id, &window);
+                        }
+                        WindowEvent::Focused(true) => {
+                            if let Some(rt) = viewer_store.viewers.get_mut(&window_id) {
+                                if !rt.pinned && !rt.ordered_above && is_app_window_visible(&window)
+                                {
+                                    order_viewer_window_relative_to_parent(
+                                        &rt.window, &window, true,
+                                    );
+                                    rt.ordered_above = true;
+                                }
+                            }
                         }
                         WindowEvent::Moved(phys_pos) => {
                             if let Some(rt) = viewer_store.viewers.get_mut(&window_id) {
@@ -4511,6 +4533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             rt.pinned,
                             is_app_window_visible(&window),
                         );
+                        rt.ordered_above = true;
                         let script = format!(
                             "window.__chathubSetPinned && window.__chathubSetPinned({});",
                             rt.pinned

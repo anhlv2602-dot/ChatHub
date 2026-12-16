@@ -924,6 +924,54 @@ pub fn sync_viewer_window_stage_manager(
 ) {
 }
 
+/// Re-orders an attached unpinned viewer window either `Above` or `Below` `main_window`
+/// while preserving the AppKit parent-child relationship so macOS Stage Manager ("One at a time")
+/// keeps both windows in the same stage without sweeping ChatHub away.
+#[cfg(target_os = "macos")]
+pub fn order_viewer_window_relative_to_parent(
+    viewer_window: &tao::window::Window,
+    main_window: &tao::window::Window,
+    above: bool,
+) {
+    use objc2_app_kit::{NSWindow, NSWindowOrderingMode};
+    use objc2_foundation::MainThreadMarker;
+    use tao::platform::macos::WindowExtMacOS;
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let viewer_ptr = viewer_window.ns_window() as *const NSWindow;
+    let main_ptr = main_window.ns_window() as *const NSWindow;
+    // SAFETY: Both `viewer_window` and `main_window` are live `tao::window::Window`
+    // instances on the macOS main thread; non-null pointers refer to valid `NSWindow` objects.
+    let (Some(viewer_ns), Some(main_ns)) = (unsafe { (viewer_ptr.as_ref(), main_ptr.as_ref()) })
+    else {
+        return;
+    };
+    if std::ptr::eq(viewer_ns, main_ns) {
+        return;
+    }
+    let mode = if above {
+        NSWindowOrderingMode::Above
+    } else {
+        NSWindowOrderingMode::Below
+    };
+    // SAFETY: `main_ns` and `viewer_ns` are distinct live `NSWindow` objects on the main
+    // thread (checked above). Calling `addChildWindow:ordered:` on an already-attached child
+    // updates its relative ordering cleanly without detaching it from Stage Manager's stage.
+    unsafe {
+        main_ns.addChildWindow_ordered(viewer_ns, mode);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn order_viewer_window_relative_to_parent(
+    _viewer_window: &tao::window::Window,
+    _main_window: &tao::window::Window,
+    _above: bool,
+) {
+}
+
 /// Detaches a viewer window from `main_window`'s AppKit child-window list before closing.
 #[cfg(target_os = "macos")]
 pub fn detach_viewer_window_from_parent(
