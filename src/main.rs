@@ -48,12 +48,14 @@ use archive::{
 use image_viewer::{
     allocate_preview_temp_path, build_protocol_response, clamp_position_to_monitor,
     cleanup_preview_cache_dir, compute_initial_or_cascade_position, compute_viewer_window_size,
-    compute_viewer_window_size_for_bounds, copy_image_file_to_pasteboard, decode_base64,
+    compute_viewer_window_size_for_bounds, configure_main_window_stage_manager,
+    copy_image_file_to_pasteboard, decode_base64, detach_viewer_window_from_parent,
     detect_image_format, is_viewer_ipc_origin_allowed, monitor_rect_from_handle,
     open_preview_image_in_mac_preview, save_preview_image_to_downloads, strip_data_url_base64,
-    validate_and_finalize_downloaded_preview, write_preview_image_bytes, MonitorRect, PreviewEntry,
-    PreviewProtocolRegistry, ValidatedPreviewImage, MAX_VIEWER_WINDOWS, PREVIEW_PROTOCOL_SCHEME,
-    PREVIEW_VIEWER_URL, VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH,
+    sync_viewer_window_stage_manager, validate_and_finalize_downloaded_preview,
+    write_preview_image_bytes, MonitorRect, PreviewEntry, PreviewProtocolRegistry,
+    ValidatedPreviewImage, MAX_VIEWER_WINDOWS, PREVIEW_PROTOCOL_SCHEME, PREVIEW_VIEWER_URL,
+    VIEWER_MIN_HEIGHT, VIEWER_MIN_WIDTH,
 };
 use menu::{build_menus, sync_archive_media_menu_checks, sync_backfill_menu_label, MenuAction};
 use service::ServiceId;
@@ -1454,6 +1456,7 @@ impl ImageViewerStore {
 
     fn close_viewer(&mut self, window_id: WindowId, main_window: &Window) {
         if let Some(rt) = self.viewers.remove(&window_id) {
+            detach_viewer_window_from_parent(&rt.window, main_window);
             remove_viewer_cache_entry(
                 &self.registry,
                 &rt.image_id,
@@ -1467,8 +1470,9 @@ impl ImageViewerStore {
         }
     }
 
-    fn shutdown_all(&mut self, clean_cache_dir: bool) {
+    fn shutdown_all(&mut self, main_window: &Window, clean_cache_dir: bool) {
         for (_, rt) in self.viewers.drain() {
+            detach_viewer_window_from_parent(&rt.window, main_window);
             remove_viewer_cache_entry(&self.registry, &rt.image_id, &rt.file_path, false);
         }
         if let Ok(mut map) = self.registry.lock() {
@@ -1572,6 +1576,12 @@ impl ImageViewerStore {
                 if rt.window.is_minimized() {
                     rt.window.set_minimized(false);
                 }
+                sync_viewer_window_stage_manager(
+                    &rt.window,
+                    main_window,
+                    rt.pinned,
+                    is_app_window_visible(main_window),
+                );
                 rt.window.set_visible(true);
                 rt.window.set_focus();
                 let _ = rt.webview.focus();
@@ -1602,7 +1612,7 @@ impl ImageViewerStore {
             .with_inner_size(win_size)
             .with_min_inner_size(LogicalSize::new(VIEWER_MIN_WIDTH, VIEWER_MIN_HEIGHT))
             .with_position(win_pos)
-            .with_visible(true)
+            .with_visible(false)
             .build(event_loop_target)
         {
             Ok(w) => w,
@@ -1718,6 +1728,15 @@ impl ImageViewerStore {
             pinned: false,
         };
 
+        // Configure Stage Manager auxiliary + child-window attachment BEFORE first order-front
+        // so macOS Stage Manager ("One at a time") never sweeps the main ChatHub window away.
+        sync_viewer_window_stage_manager(
+            &viewer_window,
+            main_window,
+            false,
+            is_app_window_visible(main_window),
+        );
+        viewer_window.set_visible(true);
         viewer_window.set_focus();
         let _ = viewer_webview.focus();
 
@@ -2417,6 +2436,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let window = window_builder.build(&event_loop)?;
+    if !is_smoke_test {
+        configure_main_window_stage_manager(&window);
+    }
     if initial_state.maximized {
         window.set_maximized(true);
     }
@@ -4483,6 +4505,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(rt) = viewer_store.viewers.get_mut(&win_id) {
                         rt.pinned = !rt.pinned;
                         rt.window.set_always_on_top(rt.pinned);
+                        sync_viewer_window_stage_manager(
+                            &rt.window,
+                            &window,
+                            rt.pinned,
+                            is_app_window_visible(&window),
+                        );
                         let script = format!(
                             "window.__chathubSetPinned && window.__chathubSetPinned({});",
                             rt.pinned
@@ -6123,7 +6151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         save_deadline = None;
                         archive_overlay = None;
                         archive_worker.shutdown_and_join();
-                        viewer_store.shutdown_all(!is_smoke_test);
+                        viewer_store.shutdown_all(&window, !is_smoke_test);
                         if !is_smoke_test {
                             save_window_state(
                                 &window,
@@ -6169,7 +6197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::LoopDestroyed if !is_smoke_test => {
                 archive_overlay = None;
                 archive_worker.shutdown_and_join();
-                viewer_store.shutdown_all(true);
+                viewer_store.shutdown_all(&window, true);
                 save_window_state(
                     &window,
                     &mut normal_bounds,

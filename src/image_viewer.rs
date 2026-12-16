@@ -818,6 +818,145 @@ pub fn open_preview_image_in_mac_preview(path: &Path) -> Result<(), String> {
     open::that_detached(path).map_err(|e| e.to_string())
 }
 
+/// Marks the main ChatHub window explicitly as a macOS Stage Manager primary window so
+/// auxiliary image viewers can stay alongside it without Stage Manager sweeping ChatHub away.
+#[cfg(target_os = "macos")]
+pub fn configure_main_window_stage_manager(main_window: &tao::window::Window) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+    use objc2_foundation::MainThreadMarker;
+    use tao::platform::macos::WindowExtMacOS;
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let ptr = main_window.ns_window() as *const NSWindow;
+    // SAFETY: `main_window` is a live `tao::window::Window` on the macOS main thread,
+    // so its non-null `ns_window()` pointer refers to a valid AppKit `NSWindow`.
+    let Some(main_ns) = (unsafe { ptr.as_ref() }) else {
+        return;
+    };
+    let current = main_ns.collectionBehavior();
+    let stage_role_mask = NSWindowCollectionBehavior::Primary
+        | NSWindowCollectionBehavior::Auxiliary
+        | NSWindowCollectionBehavior::CanJoinAllApplications;
+    let next = (current & !stage_role_mask) | NSWindowCollectionBehavior::Primary;
+    main_ns.setCollectionBehavior(next);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_main_window_stage_manager(_main_window: &tao::window::Window) {}
+
+/// Configures a floating image viewer window so macOS Stage Manager ("One at a time")
+/// keeps the main ChatHub window visible alongside it:
+/// - Unpinned: `Auxiliary | FullScreenAuxiliary | MoveToActiveSpace` and attached as a
+///   child window above `main_window` so opening/focusing the viewer never swaps ChatHub
+///   into the left Stage Manager strip.
+/// - Pinned (`📌`): detached from `main_window` with `CanJoinAllApplications |
+///   FullScreenAuxiliary | CanJoinAllSpaces` so it stays floating across Stage Manager
+///   app switches (e.g., over Chrome/Excel) without hiding ChatHub.
+#[cfg(target_os = "macos")]
+pub fn sync_viewer_window_stage_manager(
+    viewer_window: &tao::window::Window,
+    main_window: &tao::window::Window,
+    pinned: bool,
+    attach_if_unpinned: bool,
+) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode};
+    use objc2_foundation::MainThreadMarker;
+    use tao::platform::macos::WindowExtMacOS;
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let viewer_ptr = viewer_window.ns_window() as *const NSWindow;
+    let main_ptr = main_window.ns_window() as *const NSWindow;
+    // SAFETY: Both `viewer_window` and `main_window` are live `tao::window::Window`
+    // instances on the macOS main thread; non-null pointers refer to valid `NSWindow` objects.
+    let (Some(viewer_ns), Some(main_ns)) = (unsafe { (viewer_ptr.as_ref(), main_ptr.as_ref()) })
+    else {
+        return;
+    };
+    if std::ptr::eq(viewer_ns, main_ns) {
+        return;
+    }
+
+    let current = viewer_ns.collectionBehavior();
+    let clear_mask = NSWindowCollectionBehavior::Primary
+        | NSWindowCollectionBehavior::Auxiliary
+        | NSWindowCollectionBehavior::CanJoinAllApplications
+        | NSWindowCollectionBehavior::FullScreenPrimary
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::FullScreenNone
+        | NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::MoveToActiveSpace;
+    let base = current & !clear_mask;
+    viewer_ns.setHidesOnDeactivate(false);
+
+    if pinned {
+        main_ns.removeChildWindow(viewer_ns);
+        let next = base
+            | NSWindowCollectionBehavior::CanJoinAllApplications
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::CanJoinAllSpaces;
+        viewer_ns.setCollectionBehavior(next);
+    } else {
+        let next = base
+            | NSWindowCollectionBehavior::Auxiliary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::MoveToActiveSpace;
+        viewer_ns.setCollectionBehavior(next);
+        if attach_if_unpinned {
+            // SAFETY: `main_ns` and `viewer_ns` are distinct live `NSWindow` objects on
+            // the main thread (checked above), so no parent-child cycle can occur.
+            unsafe {
+                main_ns.addChildWindow_ordered(viewer_ns, NSWindowOrderingMode::Above);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_viewer_window_stage_manager(
+    _viewer_window: &tao::window::Window,
+    _main_window: &tao::window::Window,
+    _pinned: bool,
+    _attach_if_unpinned: bool,
+) {
+}
+
+/// Detaches a viewer window from `main_window`'s AppKit child-window list before closing.
+#[cfg(target_os = "macos")]
+pub fn detach_viewer_window_from_parent(
+    viewer_window: &tao::window::Window,
+    main_window: &tao::window::Window,
+) {
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::MainThreadMarker;
+    use tao::platform::macos::WindowExtMacOS;
+
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let viewer_ptr = viewer_window.ns_window() as *const NSWindow;
+    let main_ptr = main_window.ns_window() as *const NSWindow;
+    // SAFETY: Both `viewer_window` and `main_window` are live `tao::window::Window`
+    // instances on the macOS main thread prior to drop.
+    let (Some(viewer_ns), Some(main_ns)) = (unsafe { (viewer_ptr.as_ref(), main_ptr.as_ref()) })
+    else {
+        return;
+    };
+    if !std::ptr::eq(viewer_ns, main_ns) {
+        main_ns.removeChildWindow(viewer_ns);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detach_viewer_window_from_parent(
+    _viewer_window: &tao::window::Window,
+    _main_window: &tao::window::Window,
+) {
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
