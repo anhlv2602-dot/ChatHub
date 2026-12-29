@@ -582,6 +582,10 @@
       [id^="bb_msg_id_"] {
         contain: style;
       }
+      .media-viewer .mediaViewerMain .image-box.social-image > .img-center-box.social-image,
+      .media-viewer .mediaViewerMain .image-box.social-image > img.social-image {
+        position: relative !important;
+      }
     `;
     target.appendChild(style);
   }
@@ -1696,10 +1700,12 @@
       if (isSmallZaloOverlayControl(el)) return null;
       if (!(el instanceof Element) || !msgContainer.contains(el)) continue;
       if (el.closest(ZALO_NON_PHOTO_CONTAINER_SELECTOR)) continue;
+      if (!el.closest('[id^="bb_msg_id_"], .chat-item')) continue;
+      if (el.children.length > 2) continue;
       const url = extractZaloBgImageUrl(el);
       if (!url) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.width < 64 || rect.height < 64) continue;
+      if (rect.width < 64 || rect.width > 480 || rect.height < 64 || rect.height > 480) continue;
       if (rect.top < 64 && rect.height < 110) continue;
       if (
         el.closest(
@@ -1810,29 +1816,45 @@
       }
     }
 
-    const msgContainer = document.getElementById('messageViewContainer');
     const convList = document.getElementById('conversationListId');
-    const pickLargestFrom = (nodes, allowShifted) => {
-      let bestImg = null;
-      let bestArea = 0;
-      const minDim = allowShifted ? 120 : 140;
-      for (let i = 0; i < nodes.length; i += 1) {
-        const img = nodes[i];
+    const containers = document.querySelectorAll(
+      '.media-viewer, .media-viewer-layout, .image-show, #imageShowMainImage'
+    );
+    const activeContainers = [];
+    for (let i = 0; i < containers.length; i += 1) {
+      const c = containers[i];
+      const r = c.getBoundingClientRect();
+      if (c.id === 'imageShowMainImage') {
+        if (r.width >= 120 && r.height >= 120) {
+          activeContainers.push(c);
+        }
+      } else if (r.left <= 80 && r.width >= vw * 0.6 && r.height >= vh * 0.55) {
+        activeContainers.push(c);
+      }
+    }
+    if (activeContainers.length === 0) return null;
+
+    let bestImg = null;
+    let bestArea = 0;
+    const seen = new Set();
+    for (let cIdx = 0; cIdx < activeContainers.length; cIdx += 1) {
+      const imgs = activeContainers[cIdx].querySelectorAll('img');
+      for (let i = 0; i < imgs.length; i += 1) {
+        const img = imgs[i];
+        if (seen.has(img)) continue;
+        seen.add(img);
         if (convList && convList.contains(img)) continue;
-        if (img.closest('.zavatar, [class*="avatar" i]')) continue;
-        const r = img.getBoundingClientRect();
-        if (r.width < minDim || r.height < minDim) continue;
-        if (r.height <= 96 && r.top >= vh - 150) continue;
-        if (allowShifted) {
-          if (r.right < vw * 0.1 || r.left > vw * 0.9 || r.bottom < vh * 0.08 || r.top > vh * 0.95) {
-            continue;
-          }
-        } else if (
-          r.right < vw * 0.18 ||
-          r.left > vw * 0.82 ||
-          r.bottom < vh * 0.14 ||
-          r.top > vh * 0.86
+        if (
+          img.closest(
+            '.media-viewer__header, .media-viewer__footer, .media-viewer__body__right, .imageShowSliderThumb, .image-show__slider, .image-show__bottom, .zavatar, [class*="avatar" i]'
+          )
         ) {
+          continue;
+        }
+        const r = img.getBoundingClientRect();
+        if (r.width < 120 || r.height < 120) continue;
+        if (r.height <= 96 && r.top >= vh - 150) continue;
+        if (r.right < vw * 0.1 || r.left > vw * 0.9 || r.bottom < vh * 0.08 || r.top > vh * 0.95) {
           continue;
         }
         if (img.complete && img.naturalWidth === 0) continue;
@@ -1846,139 +1868,8 @@
           bestImg = img;
         }
       }
-      return bestImg;
-    };
-
-    const modalImgs = document.querySelectorAll(
-      '#image-show__thumb img, .image-show img, [class*="image-show" i] img, [class*="media-viewer" i] img, .zl-modal img, .z-modal img, [role="dialog"] img'
-    );
-    const inModal = pickLargestFrom(modalImgs, true);
-    if (inModal) return inModal;
-
-    const allImgs = Array.from(document.querySelectorAll('img')).filter(
-      (img) => (!msgContainer || !msgContainer.contains(img)) && (!convList || !convList.contains(img))
-    );
-    return pickLargestFrom(allImgs, false);
-  }
-
-  const ZALO_LB_REPAIR_PROPS = [
-    'position',
-    'top',
-    'left',
-    'right',
-    'bottom',
-    'transform',
-    'margin',
-    'max-width',
-    'max-height',
-    'width',
-    'height',
-    'object-fit',
-    'z-index',
-  ];
-  let repairedZaloLbImg = null;
-  let repairedZaloLbSavedStyle = null;
-  let zaloLbResizeTriedSrc = '';
-  let zaloLbUserInteractedSrc = '';
-  let zaloLbRepairRecheckTimer = null;
-
-  function restoreZaloLightboxImageStyle() {
-    if (repairedZaloLbImg && repairedZaloLbImg.style && repairedZaloLbSavedStyle) {
-      for (let i = 0; i < ZALO_LB_REPAIR_PROPS.length; i += 1) {
-        const prop = ZALO_LB_REPAIR_PROPS[i];
-        const prev = repairedZaloLbSavedStyle[prop];
-        if (prev && prev.value) {
-          repairedZaloLbImg.style.setProperty(prop, prev.value, prev.priority);
-        } else {
-          repairedZaloLbImg.style.removeProperty(prop);
-        }
-      }
-      delete repairedZaloLbImg.dataset.chathubLbRepaired;
     }
-    repairedZaloLbImg = null;
-    repairedZaloLbSavedStyle = null;
-  }
-
-  function isZaloLightboxImageMispositioned(lbImg) {
-    if (!lbImg || !lbImg.isConnected) return false;
-    if (!lbImg.complete || lbImg.naturalWidth <= 0 || lbImg.naturalHeight <= 0) return false;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    if (vw < 360 || vh < 260) return false;
-    const r = lbImg.getBoundingClientRect();
-    const canvasTop = 44;
-    const canvasBottom = Math.max(canvasTop + 120, vh - 56);
-    const canvasH = canvasBottom - canvasTop;
-    const visH = Math.max(0, Math.min(r.bottom, canvasBottom) - Math.max(r.top, canvasTop));
-    const isZoomedLarge = r.width >= vw * 0.75 || r.height >= canvasH * 0.85;
-    const pushedDown = r.top > canvasTop + canvasH * 0.5 && r.bottom > canvasBottom - 24;
-    const pushedUp = r.bottom < canvasTop + canvasH * 0.35;
-    const heavilyClipped = r.height >= 120 && visH < r.height * 0.55;
-    return !isZoomedLarge && (pushedDown || pushedUp || heavilyClipped);
-  }
-
-  function repairZaloLightboxLayout(lbImg) {
-    if (!lbImg) {
-      restoreZaloLightboxImageStyle();
-      zaloLbResizeTriedSrc = '';
-      zaloLbUserInteractedSrc = '';
-      if (zaloLbRepairRecheckTimer) {
-        clearTimeout(zaloLbRepairRecheckTimer);
-        zaloLbRepairRecheckTimer = null;
-      }
-      return;
-    }
-    const srcKey = lbImg.currentSrc || lbImg.getAttribute('src') || '';
-    if (repairedZaloLbImg && repairedZaloLbImg !== lbImg) {
-      restoreZaloLightboxImageStyle();
-    }
-    if (srcKey && zaloLbUserInteractedSrc === srcKey) {
-      return;
-    }
-    if (lbImg.dataset.chathubLbRepaired === '1') {
-      return;
-    }
-    if (!isZaloLightboxImageMispositioned(lbImg)) {
-      return;
-    }
-    if (zaloLbResizeTriedSrc !== srcKey) {
-      zaloLbResizeTriedSrc = srcKey;
-      dispatchSyntheticResize();
-      if (zaloLbRepairRecheckTimer) {
-        clearTimeout(zaloLbRepairRecheckTimer);
-      }
-      zaloLbRepairRecheckTimer = setTimeout(() => {
-        zaloLbRepairRecheckTimer = null;
-        syncZaloLightboxDetachBtn();
-      }, 140);
-      return;
-    }
-
-    const saved = {};
-    for (let i = 0; i < ZALO_LB_REPAIR_PROPS.length; i += 1) {
-      const prop = ZALO_LB_REPAIR_PROPS[i];
-      saved[prop] = {
-        value: lbImg.style.getPropertyValue(prop),
-        priority: lbImg.style.getPropertyPriority(prop),
-      };
-    }
-    repairedZaloLbImg = lbImg;
-    repairedZaloLbSavedStyle = saved;
-    lbImg.dataset.chathubLbRepaired = '1';
-
-    lbImg.style.setProperty('position', 'fixed', 'important');
-    lbImg.style.setProperty('top', '50%', 'important');
-    lbImg.style.setProperty('left', '50%', 'important');
-    lbImg.style.setProperty('right', 'auto', 'important');
-    lbImg.style.setProperty('bottom', 'auto', 'important');
-    lbImg.style.setProperty('transform', 'translate(-50%, -50%)', 'important');
-    lbImg.style.setProperty('margin', '0', 'important');
-    lbImg.style.setProperty('max-width', 'calc(100vw - 96px)', 'important');
-    lbImg.style.setProperty('max-height', 'calc(100vh - 132px)', 'important');
-    lbImg.style.setProperty('width', 'auto', 'important');
-    lbImg.style.setProperty('height', 'auto', 'important');
-    lbImg.style.setProperty('object-fit', 'contain', 'important');
-    lbImg.style.setProperty('z-index', '2147483640', 'important');
+    return bestImg;
   }
 
   function closeZaloNativeLightbox() {
@@ -2025,7 +1916,6 @@
     const lbImg = findZaloLightboxImage();
     if (!lbImg) return false;
     if (!dispatchZaloImagePreview(lbImg)) return false;
-    restoreZaloLightboxImageStyle();
     removeZaloLightboxDetachBtn();
     closeZaloNativeLightbox();
     if (unifiedModeActive) {
@@ -2039,13 +1929,11 @@
     const lbImg = findZaloLightboxImage();
     const existing = document.getElementById(ZALO_DETACH_BTN_ID);
     if (!lbImg) {
-      repairZaloLightboxLayout(null);
       if (existing) existing.remove();
       updateZaloArchiveHintPill();
       updateZaloBackfillPill();
       return;
     }
-    repairZaloLightboxLayout(lbImg);
     updateZaloArchiveHintPill();
     updateZaloBackfillPill();
     if (existing) return;
@@ -3698,18 +3586,8 @@
       ) {
         return;
       }
-      if (
-        repairedZaloLbImg &&
-        repairedZaloLbImg.isConnected &&
-        hasZaloFullscreenOverlay() &&
-        event.clientY >= window.innerHeight - 84
-      ) {
-        zaloLbUserInteractedSrc =
-          repairedZaloLbImg.currentSrc || repairedZaloLbImg.getAttribute('src') || '';
-        restoreZaloLightboxImageStyle();
-      }
       if (unifiedModeActive) scheduleZaloOverlayYieldCheck([25, 110, 260, 550]);
-      scheduleZaloLightboxDetachSync([80, 260, 560]);
+      scheduleZaloLightboxDetachSync([80, 260, 560, 1200]);
       const convRoot = document.getElementById('conversationListId') || findZaloConversationListRoot();
       if (convRoot && event.target instanceof Node && convRoot.contains(event.target)) {
         onZaloArchivePossibleThreadSwitch();
